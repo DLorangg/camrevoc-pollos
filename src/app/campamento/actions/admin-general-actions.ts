@@ -489,7 +489,7 @@ export async function exportarCampamentoExcelAction(
       contactoDonacion: { header: "Contacto donación", width: 24, value: (i) => i.contacto_donacion ? i.contacto_donacion.trim() : "-" },
     };
     const columnasDisponibles = Object.keys(definiciones) as ColumnaExportacionCampamento[];
-    const columnasSolicitadas = filtros.columnas?.length ? filtros.columnas : columnasDisponibles;
+    const columnasSolicitadas = filtros.columnas === undefined ? columnasDisponibles : filtros.columnas;
     const columnas = columnasDisponibles.filter((columna) => columnasSolicitadas.includes(columna));
     if (columnas.length === 0) {
       return { ok: false, error: "Seleccioná al menos una columna para exportar." };
