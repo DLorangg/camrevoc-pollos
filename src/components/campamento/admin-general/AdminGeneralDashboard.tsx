@@ -25,6 +25,12 @@ import { logoutAdminGeneral } from "@/app/campamento/actions/admin-general-auth"
 import { exportarCampamentoExcelAction } from "@/app/campamento/actions/admin-general-actions";
 import FichaInscriptoModal from "./FichaInscriptoModal";
 import { normalizarEtapa } from "@/config/campamento-coordinadores";
+import {
+  FILTRO_ROL_TODOS,
+  coincideFiltroRol,
+  contarInscriptosPorRol,
+  obtenerRolesDisponibles,
+} from "@/lib/campamento/filtros-inscriptos";
 
 interface AdminGeneralDashboardProps {
   inscriptos: InscriptoAdminGeneral[];
@@ -54,6 +60,7 @@ export default function AdminGeneralDashboard({
   // Estados de navegación y filtros
   const [destino, setDestino] = useState<FiltroDestino>("TODOS");
   const [etapa, setEtapa] = useState<string>("TODAS");
+  const [filtroRol, setFiltroRol] = useState<string>(FILTRO_ROL_TODOS);
   const [filtroEstado, setFiltroEstado] = useState<FiltroEstadoPago>("TODOS");
   const [busqueda, setBusqueda] = useState<string>("");
 
@@ -93,6 +100,43 @@ export default function AdminGeneralDashboard({
     }
   };
 
+  // Roles reales disponibles en los datos recibidos (sin inventar valores)
+  const rolesDisponibles = useMemo(
+    () => obtenerRolesDisponibles(inscriptos),
+    [inscriptos],
+  );
+
+  // Conteo por rol dentro del ámbito actual de Destino + Etapa
+  const conteoPorRolEnAmbito = useMemo(() => {
+    const enAmbito = inscriptos.filter((item) => {
+      if (destino !== "TODOS" && item.destino !== destino) return false;
+      if (etapa !== "TODAS") {
+        const numEtapa = normalizarEtapa(etapa);
+        if (numEtapa && normalizarEtapa(item.etapa) !== numEtapa) return false;
+      }
+      return true;
+    });
+    return contarInscriptosPorRol(enAmbito);
+  }, [inscriptos, destino, etapa]);
+
+  const cantidadFiltrosActivos = useMemo(() => {
+    let count = 0;
+    if (destino !== "TODOS") count++;
+    if (etapa !== "TODAS") count++;
+    if (filtroRol !== FILTRO_ROL_TODOS) count++;
+    if (filtroEstado !== "TODOS") count++;
+    if (busqueda.trim().length > 0) count++;
+    return count;
+  }, [destino, etapa, filtroRol, filtroEstado, busqueda]);
+
+  const limpiarTodosLosFiltros = () => {
+    setDestino("TODOS");
+    setEtapa("TODAS");
+    setFiltroRol(FILTRO_ROL_TODOS);
+    setFiltroEstado("TODOS");
+    setBusqueda("");
+  };
+
   // Inscriptos filtrados en tiempo real
   const inscriptosFiltrados = useMemo(() => {
     return inscriptos.filter((item) => {
@@ -109,7 +153,12 @@ export default function AdminGeneralDashboard({
         }
       }
 
-      // 3. Filtro Estado de Pago
+      // 3. Filtro Rol (intersección AND con etapa y demás filtros)
+      if (!coincideFiltroRol(item.rol, filtroRol)) {
+        return false;
+      }
+
+      // 4. Filtro Estado de Pago
       if (filtroEstado === "PAGADOS" && item.estadoPago !== "PAGADO") return false;
       if (filtroEstado === "PARCIALES" && item.estadoPago !== "PARCIAL") return false;
       if (filtroEstado === "PENDIENTES" && item.estadoPago !== "PENDIENTE") return false;
@@ -117,7 +166,7 @@ export default function AdminGeneralDashboard({
       if (filtroEstado === "REVISION" && item.montoPendienteRevision <= 0) return false;
       if (filtroEstado === "COMPARTIDO" && !item.tieneComprobanteCompartido) return false;
 
-      // 4. Búsqueda por texto (Nombre, Apellido, DNI, Teléfono)
+      // 5. Búsqueda por texto (Nombre, Apellido, DNI, Teléfono)
       if (busqueda.trim().length > 0) {
         const q = busqueda.trim().toLowerCase();
         const qDigits = q.replace(/\D/g, "");
@@ -136,7 +185,7 @@ export default function AdminGeneralDashboard({
 
       return true;
     });
-  }, [inscriptos, destino, etapa, filtroEstado, busqueda]);
+  }, [inscriptos, destino, etapa, filtroRol, filtroEstado, busqueda]);
 
   // Métricas reactivas del conjunto actualmente filtrado por Destino y Etapa
   const metricasVista = useMemo(() => {
@@ -220,6 +269,7 @@ export default function AdminGeneralDashboard({
       const res = await exportarCampamentoExcelAction({
         destino: destino === "TODOS" ? undefined : destino,
         etapa: etapa === "TODAS" ? undefined : etapa,
+        rol: filtroRol === FILTRO_ROL_TODOS ? undefined : filtroRol,
         estadoPago: filtroEstado === "TODOS" ? undefined : filtroEstado,
         busqueda: busqueda.trim() || undefined,
       });
@@ -526,6 +576,44 @@ export default function AdminGeneralDashboard({
             />
           </div>
 
+          {/* Filtros por Rol (opciones reales presentes en los datos) */}
+          {rolesDisponibles.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <span className="text-[11px] font-bold uppercase text-slate-400 mr-1">
+                Rol:
+              </span>
+              <button
+                type="button"
+                onClick={() => setFiltroRol(FILTRO_ROL_TODOS)}
+                className={`rounded-full px-3 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                  filtroRol === FILTRO_ROL_TODOS
+                    ? "bg-emerald-600 text-white"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                }`}
+              >
+                Todos los roles
+              </button>
+              {rolesDisponibles.map((rolItem) => {
+                const count = conteoPorRolEnAmbito[rolItem.toUpperCase()] ?? 0;
+                const activo = filtroRol === rolItem;
+                return (
+                  <button
+                    key={rolItem}
+                    type="button"
+                    onClick={() => setFiltroRol(rolItem)}
+                    className={`rounded-full px-3 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                      activo
+                        ? "bg-emerald-600 text-white"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
+                  >
+                    {rolItem} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* Filtros de Estado */}
           <div className="flex flex-wrap items-center gap-2 pt-1">
             <span className="text-[11px] font-bold uppercase text-slate-400 mr-1">
@@ -557,23 +645,26 @@ export default function AdminGeneralDashboard({
             ))}
           </div>
 
-          <div className="flex items-center justify-between text-xs text-slate-400 pt-1">
-            <p>
-              Mostrando <strong>{inscriptosFiltrados.length}</strong> de{" "}
-              <strong>{inscriptos.length}</strong> inscriptos totales.
-            </p>
-            {(busqueda || filtroEstado !== "TODOS" || destino !== "TODOS" || etapa !== "TODAS") && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 pt-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <p>
+                Mostrando <strong>{inscriptosFiltrados.length}</strong> de{" "}
+                <strong>{inscriptos.length}</strong> inscriptos totales.
+              </p>
+              {cantidadFiltrosActivos > 0 && (
+                <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                  {cantidadFiltrosActivos}{" "}
+                  {cantidadFiltrosActivos === 1 ? "filtro activo" : "filtros activos"}
+                </span>
+              )}
+            </div>
+            {cantidadFiltrosActivos > 0 && (
               <button
                 type="button"
-                onClick={() => {
-                  setDestino("TODOS");
-                  setEtapa("TODAS");
-                  setFiltroEstado("TODOS");
-                  setBusqueda("");
-                }}
+                onClick={limpiarTodosLosFiltros}
                 className="text-emerald-700 font-bold hover:underline cursor-pointer"
               >
-                Restablecer todos los filtros
+                Limpiar todos los filtros
               </button>
             )}
           </div>
@@ -581,11 +672,22 @@ export default function AdminGeneralDashboard({
 
         {/* Tabla / Listado de Inscriptos */}
         {inscriptosFiltrados.length === 0 ? (
-          <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500 shadow-2xs">
-            <p className="font-bold text-slate-700">No se encontraron inscriptos</p>
-            <p className="mt-1 text-xs text-slate-400">
-              No hay participantes que coincidan con los filtros o la búsqueda ingresada.
-            </p>
+          <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500 shadow-2xs space-y-3">
+            <div>
+              <p className="font-bold text-slate-700">No se encontraron inscriptos</p>
+              <p className="mt-1 text-xs text-slate-400">
+                No hay participantes que coincidan con los filtros o la búsqueda ingresada.
+              </p>
+            </div>
+            {cantidadFiltrosActivos > 0 && (
+              <button
+                type="button"
+                onClick={limpiarTodosLosFiltros}
+                className="inline-flex items-center rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+              >
+                Limpiar filtros
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
