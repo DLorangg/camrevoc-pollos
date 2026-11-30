@@ -61,7 +61,7 @@ export default function AdminGeneralDashboard({
   const [destino, setDestino] = useState<FiltroDestino>("TODOS");
   const [etapa, setEtapa] = useState<string>("TODAS");
   const [filtroRol, setFiltroRol] = useState<string>(FILTRO_ROL_TODOS);
-  const [filtroEstado, setFiltroEstado] = useState<FiltroEstadoPago>("TODOS");
+  const [filtroEstado, setFiltroEstado] = useState<FiltroEstadoPago[]>([]);
   const [busqueda, setBusqueda] = useState<string>("");
 
   // Ficha individual
@@ -124,7 +124,7 @@ export default function AdminGeneralDashboard({
     if (destino !== "TODOS") count++;
     if (etapa !== "TODAS") count++;
     if (filtroRol !== FILTRO_ROL_TODOS) count++;
-    if (filtroEstado !== "TODOS") count++;
+    if (filtroEstado.length > 0) count++;
     if (busqueda.trim().length > 0) count++;
     return count;
   }, [destino, etapa, filtroRol, filtroEstado, busqueda]);
@@ -133,7 +133,7 @@ export default function AdminGeneralDashboard({
     setDestino("TODOS");
     setEtapa("TODAS");
     setFiltroRol(FILTRO_ROL_TODOS);
-    setFiltroEstado("TODOS");
+    setFiltroEstado([]);
     setBusqueda("");
   };
 
@@ -158,13 +158,19 @@ export default function AdminGeneralDashboard({
         return false;
       }
 
-      // 4. Filtro Estado de Pago
-      if (filtroEstado === "PAGADOS" && item.estadoPago !== "PAGADO") return false;
-      if (filtroEstado === "PARCIALES" && item.estadoPago !== "PARCIAL") return false;
-      if (filtroEstado === "PENDIENTES" && item.estadoPago !== "PENDIENTE") return false;
-      if (filtroEstado === "DIFICULTAD" && !item.dificultad_pago) return false;
-      if (filtroEstado === "REVISION" && item.montoPendienteRevision <= 0) return false;
-      if (filtroEstado === "COMPARTIDO" && !item.tieneComprobanteCompartido) return false;
+      // 4. Los estados seleccionados se combinan con OR.
+      const coincideEstado =
+        filtroEstado.length === 0 ||
+        filtroEstado.some((estado) => {
+          if (estado === "PAGADOS") return item.estadoPago === "PAGADO";
+          if (estado === "PARCIALES") return item.estadoPago === "PARCIAL";
+          if (estado === "PENDIENTES") return item.estadoPago === "PENDIENTE";
+          if (estado === "DIFICULTAD") return item.dificultad_pago;
+          if (estado === "REVISION") return item.montoPendienteRevision > 0;
+          if (estado === "COMPARTIDO") return item.tieneComprobanteCompartido;
+          return false;
+        });
+      if (!coincideEstado) return false;
 
       // 5. Búsqueda por texto (Nombre, Apellido, DNI, Teléfono)
       if (busqueda.trim().length > 0) {
@@ -177,7 +183,7 @@ export default function AdminGeneralDashboard({
         const match =
           nombreCompleto.includes(q) ||
           apellidoPrimero.includes(q) ||
-          (qDigits.length >= 3 && item.dni.includes(qDigits)) ||
+          (qDigits.length >= 1 && item.dni.replace(/\D/g, "").includes(qDigits)) ||
           (qDigits.length >= 4 && tel.includes(qDigits));
 
         if (!match) return false;
@@ -270,7 +276,7 @@ export default function AdminGeneralDashboard({
         destino: destino === "TODOS" ? undefined : destino,
         etapa: etapa === "TODAS" ? undefined : etapa,
         rol: filtroRol === FILTRO_ROL_TODOS ? undefined : filtroRol,
-        estadoPago: filtroEstado === "TODOS" ? undefined : filtroEstado,
+        estadoPago: filtroEstado.length > 0 ? filtroEstado : undefined,
         busqueda: busqueda.trim() || undefined,
       });
 
@@ -619,9 +625,20 @@ export default function AdminGeneralDashboard({
             <span className="text-[11px] font-bold uppercase text-slate-400 mr-1">
               Estado:
             </span>
+            <button
+              type="button"
+              onClick={() => setFiltroEstado([])}
+              aria-pressed={filtroEstado.length === 0}
+              className={`rounded-full px-3 py-1 text-xs font-semibold cursor-pointer transition-colors ${
+                filtroEstado.length === 0
+                  ? "bg-slate-900 text-white"
+                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+              }`}
+            >
+              Todos los estados
+            </button>
             {(
               [
-                ["TODOS", "Todos los estados"],
                 ["PAGADOS", `Al día (${metricasVista.conteoPagados})`],
                 ["PARCIALES", `Pago parcial (${metricasVista.conteoParciales})`],
                 ["PENDIENTES", `Sin pagos (${metricasVista.conteoPendientes})`],
@@ -633,9 +650,15 @@ export default function AdminGeneralDashboard({
               <button
                 key={val}
                 type="button"
-                onClick={() => setFiltroEstado(val)}
+                onClick={() =>
+                  setFiltroEstado((actuales) =>
+                    actuales.includes(val)
+                      ? actuales.filter((estado) => estado !== val)
+                      : [...actuales, val],
+                  )
+                }
                 className={`rounded-full px-3 py-1 text-xs font-semibold cursor-pointer transition-colors ${
-                  filtroEstado === val
+                  filtroEstado.includes(val)
                     ? "bg-slate-900 text-white"
                     : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                 }`}
@@ -699,7 +722,7 @@ export default function AdminGeneralDashboard({
                     <th className="px-3 py-3">Campamento / Etapa</th>
                     <th className="px-3 py-3 text-right">Tarifa Base</th>
                     <th className="px-3 py-3 text-right">Abonado</th>
-                    <th className="px-3 py-3 text-right">Saldo</th>
+                    <th className="px-3 py-3 text-right">Saldo pendiente</th>
                     <th className="px-3 py-3 text-center">Estado</th>
                     <th className="px-3 py-3">Último Teléfono</th>
                     <th className="px-3 py-3">Alertas</th>
