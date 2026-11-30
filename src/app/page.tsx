@@ -96,12 +96,19 @@ export default function LandingPage() {
           </div>
 
           {/* Acceso para coordinadores */}
-          <div className="mt-2.5 text-center">
+          <div className="mt-2.5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-center">
             <Link
               href="/campamento/coordinacion"
               className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-emerald-700 transition-colors"
             >
               <span>🔐 Portal de Coordinación por Etapa</span>
+              <ArrowRight className="h-3 w-3" />
+            </Link>
+            <Link
+              href="/campamento/admin-general/login"
+              className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:text-emerald-900 transition-colors"
+            >
+              <span>🔐 Administración General</span>
               <ArrowRight className="h-3 w-3" />
             </Link>
           </div>
