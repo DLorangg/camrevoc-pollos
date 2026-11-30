@@ -10,6 +10,7 @@ import {
   Shirt,
   Vote,
   Users,
+  ShieldCheck,
 } from "lucide-react";
 
 export default function LandingPage() {
@@ -92,6 +93,18 @@ export default function LandingPage() {
             >
               <ReceiptText className="h-3.5 w-3.5 text-slate-500 transition-colors group-hover/btn:text-slate-700" />
               <span>Ver mis pagos</span>
+            </Link>
+          </div>
+
+          {/* Acceso a Administración General */}
+          <div className="mt-3">
+            <Link
+              href="/campamento/admin-general/login"
+              className="group/admin flex w-full items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-center text-xs font-semibold text-emerald-800 transition-colors hover:border-emerald-300 hover:bg-emerald-100 sm:text-sm"
+            >
+              <ShieldCheck className="h-4 w-4 text-emerald-700" />
+              <span>Administración General · Tesorería</span>
+              <ArrowRight className="h-3.5 w-3.5 transition-transform group-hover/admin:translate-x-0.5" />
             </Link>
           </div>
 
