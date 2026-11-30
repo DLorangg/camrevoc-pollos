@@ -2,8 +2,6 @@
 
 import { useState, useTransition } from "react";
 import {
-  FileText,
-  ExternalLink,
   MessageCircle,
   CheckCircle,
   XCircle,
@@ -19,6 +17,7 @@ import {
   observarPagoCampamento,
   actualizarPagoCampamento,
 } from "@/app/campamento/actions/coordinacion-pagos";
+import VerComprobanteButton from "@/components/campamento/VerComprobanteButton";
 
 interface PagosPendientesSectionProps {
   pagos: PagoPendienteRevision[];
@@ -161,16 +160,12 @@ export default function PagosPendientesSection({
                 {/* Comprobante & WhatsApp */}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {pago.comprobante_url ? (
-                    <a
-                      href={pago.comprobante_url}
-                      target="_blank"
-                      rel="noreferrer"
+                    <VerComprobanteButton
+                      pagoId={pago.id}
+                      rol="coordinador"
+                      label="Ver Comprobante"
                       className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 transition-colors"
-                    >
-                      <FileText className="h-3.5 w-3.5" />
-                      <span>Ver Comprobante</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
+                    />
                   ) : (
                     <span className="text-xs text-slate-400 italic">Sin comprobante</span>
                   )}

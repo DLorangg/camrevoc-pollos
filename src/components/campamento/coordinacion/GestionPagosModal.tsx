@@ -7,17 +7,16 @@ import {
   Upload,
   Calendar,
   User,
-  ExternalLink,
   Loader2,
   CheckCircle2,
   AlertCircle,
-  FileText,
   Clock,
   XCircle,
 } from "lucide-react";
 import type { InscriptoConPagos } from "@/types/campamento";
 import { registrarPagoCampamento } from "@/app/campamento/actions/coordinacion-pagos";
 import { formatPrecio } from "@/config/campamento";
+import VerComprobanteButton from "@/components/campamento/VerComprobanteButton";
 
 interface GestionPagosModalProps {
   inscripto: InscriptoConPagos | null;
@@ -290,16 +289,12 @@ export default function GestionPagosModal({
                         )}
 
                         {pago.comprobante_url && (
-                          <a
-                            href={pago.comprobante_url}
-                            target="_blank"
-                            rel="noreferrer"
+                          <VerComprobanteButton
+                            pagoId={pago.id}
+                            rol="coordinador"
+                            label="Comprobante"
                             className="inline-flex items-center gap-1 font-semibold text-emerald-700 hover:underline shrink-0 text-[11px]"
-                          >
-                            <FileText className="h-3.5 w-3.5" />
-                            Comprobante
-                            <ExternalLink className="h-3 w-3" />
-                          </a>
+                          />
                         )}
                       </div>
                     </div>

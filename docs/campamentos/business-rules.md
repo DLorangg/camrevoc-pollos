@@ -66,10 +66,8 @@ Las familias pueden realizar pagos parciales sucesivos a lo largo de los meses h
 
 ## 4. Política de Hermanos y Transferencias Compartidas
 
-1. **Estado Actual en Código:** La interfaz `/campamento/pagos` permite a una familia vincular un segundo hermano en una misma operación, desglosando los importes correspondientes a cada uno. El sistema genera dos registros en la tabla `pagos` (uno por hermano) con `estado = 'PENDIENTE'`, compartiendo la misma URL del comprobante respaldatorio en Storage.
-2. **Requisito Pendiente (3 o más Hermanos):**
-   - **Decisión Humana Definitiva:** El sistema debe soportar **3 o más hermanos** cubiertos por una misma transferencia y comprobante bancario.
-   - **Estado:** Clasificado como **requisito pendiente de implementación futura** (no modificar el código en esta fase).
+1. **Soporte Dinámico de Hermanos (Implementado):** La interfaz `/campamento/pagos` y el servidor (`familia-pagos.ts` + RPC `campa_registrar_pagos_familia_atomico`) permiten vincular dinámicamente a varios hermanos/as en una misma operación (hasta un máximo de **6 participantes por envío**: el participante principal más hasta 5 hermanos/as), desglosando los importes enteros correspondientes a cada uno.
+2. **Persistencia Transaccional Compartida:** El sistema inserta en una única transacción PostgreSQL un registro en `pagos` por cada participante incluido con `estado = 'PENDIENTE'` y `subido_por = 'FAMILIA'`, compartiendo la misma `comprobante_url` verificada en Storage.
 
 ---
 
@@ -94,4 +92,38 @@ Las familias pueden realizar pagos parciales sucesivos a lo largo de los meses h
 4. **Teléfonos de Contacto:** Como la tabla `inscriptos` no posee teléfono propio, el sistema muestra el último teléfono informado en un pago según el orden temporal de los registros (`created_at` descendente) con orden secundario determinístico por `id` descendente, conservando en la ficha el historial de teléfonos anteriores. Si un pago no registró teléfono, no sobreescribe un teléfono anterior válido.
 5. **Comprobantes Compartidos:** En pagos con comprobante compartido entre hermanos o familiares, el panel señala la relación verificable mediante la URL compartida del comprobante, detallando en la ficha a los demás inscriptos asociados sin fusionar fichas ni duplicar montos contables.
 6. **Exportación a Excel:** Permite exportar la nómina total o filtrada a `.xlsx` respetando todos los filtros activos en pantalla (campamento, etapa, búsqueda y estado contable incluyendo *Comprobante compartido*). El DNI se exporta con formato explícito de texto (`t: 's'`, `z: '@'`) para preservar ceros iniciales, ordenado alfabéticamente por apellido y nombre.
+
+---
+
+## 7. Modelo de Privacidad, Consulta Familiar por DNI y Evaluación de Amenazas
+
+### Principio Fundamental: El DNI no es un Secreto ni una Credencial de Autenticación
+En el contexto de la comunidad educativa y pastoral de CamReVoc, el DNI de los menores es un dato administrativo conocido o deducible por directivos, docentes, animadores y compañeros de curso. Por lo tanto, el ingreso del DNI en `/campamento/pagos` funciona como un mecanismo de **localización de registro** para facilitar la autogestión de comprobantes, pero **no constituye autenticación de identidad fuerte**.
+
+### Evaluación de Exposición de Datos (Fase 2)
+1. **Datos Protegidos (Estricta Exclusión de la Interfaz Familiar):**
+   - **Salud y Alimentación:** `regimen_alimentario` y `detalle_alimentario` (alergias, celiaquía, etc.) quedan estrictamente vedados. Solo los coordinadores de etapa y administradores generales pueden visualizarlos.
+   - **Vulnerabilidad Económica:** El indicador `dificultad_pago` no se expone bajo ninguna circunstancia a nivel público.
+   - **Acción Solidaria:** `quiere_aportar` y `contacto_donacion` permanecen restringidos.
+   - **Claves Internas y Notas de Auditoría:** No se devuelven UUIDs internos (`inscriptos.id`) ni notas internas de coordinación (`motivo_rechazo` es saneado mediante allowlist de motivos financieros antes de ser transmitido).
+2. **Datos Expuestos por Diseño en el DTO Público (`InscriptoFamiliaPublicoDTO`):**
+   - `dni`, `nombre`, `apellido`, `etapa`, `destino`, `tarifa`.
+   - `totalAbonado` (suma de pagos aprobados) y `saldoPendiente`.
+   - `pagosPendientes` (`monto` y `created_at` de comprobantes en revisión, sin exponer `id` ni `observaciones`) y `montoPendienteTotal`.
+   - `pagoRechazado` (`motivo` financiero saneado sin notas internas y `fecha` del último rechazo, si existe) y `pagoToken` temporal firmado con HMAC-SHA256.
+3. **Riesgo Residual Aceptado:**
+   - Un tercero con acceso al DNI de un menor puede deducir si asiste a los campamentos de verano 2027, el destino correspondiente y su situación financiera/deuda respecto al arancel.
+4. **Contramedidas de Mitigación Operativa Implementadas:**
+   - **Rate Limiting Atómico en PostgreSQL:** Límite independiente por IP (máx. 10 / 10 min) y por DNI (máx. 6 / 10 min) con bloqueo automático por 15 minutos, previniendo la enumeración masiva y el scraping del padrón.
+   - **Capability Token (`pagoToken`):** Token temporal (máx. 30 minutos) firmado criptográficamente con HMAC-SHA256 (`CAMPAMENTO_SESSION_SECRET`), que autoriza exclusivamente a informar pagos para el DNI consultado sin permitir inyección de identificadores foráneos.
+   - **Idempotencia Transaccional y Reconciliación Serializada:** Reclamo atómico (`campa_claim_pago_idempotency`), lease renovable y reconciliación serializada (`campa_reconciliar_pago_idempotency`) que garantizan que una misma operación no se duplique ni se pierda ante fallas de red.
+
+### Alternativas de Autenticación y Autorización Evaluadas
+Para temporadas futuras o revisiones estructurales, se evaluaron tres alternativas para robustecer la privacidad sin exponer datos de menores:
+- **Alternativa 1 — PIN Familiar Generado en Inscripción:** Generar una clave alfanumérica única (ej: 6 caracteres) al momento de inscribir al participante en `/campamento/inscripcion`. Para consultar saldos en `/campamento/pagos`, se requeriría DNI + PIN Familiar.
+- **Alternativa 2 — Magic Link / Token Temporal por WhatsApp o Email:** Enviar un enlace firmado o código temporal OTP de un solo uso al teléfono o correo electrónico registrado por el adulto responsable en la inscripción.
+- **Alternativa 3 — Validación de Segundo Factor de Bajo Rozamiento:** Solicitar junto al DNI un dato de verificación no visible públicamente (por ejemplo, fecha de nacimiento o últimos 4 dígitos del teléfono informado en la inscripción).
+
+**Decisión Vigente:** Se mantiene la operatoria actual por DNI con las mitigaciones de Fase 2 (rate limiting, DTO allowlist estricto, capability token e idempotencia) para asegurar que las familias completen la carga de transferencias sin barreras de entrada ni pérdida de comprobantes.
+
 

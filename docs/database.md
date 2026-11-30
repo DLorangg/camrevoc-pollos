@@ -180,10 +180,70 @@ Registro dinámico de nombres de coordinadores que han ingresado a cada etapa pa
 | `nombre` | `TEXT` | `string` | `NOT NULL` | Nombre ingresado por el coordinador. |
 | **Restricción** | `UNIQUE(etapa, nombre)` | - | Evita duplicar el mismo nombre en la misma etapa. |
 
+#### 5. `campa_rate_limits` (Fase 2 - Seguridad)
+Contadores de rate limiting persistente por IP y por DNI para Campamentos. **Requiere ejecución manual** de [`docs/sql/2026-campamento-rate-limit.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-rate-limit.sql).
+RLS habilitado con `REVOKE ALL` a `anon`/`authenticated` y `GRANT` exclusivo a `service_role`.
+
+| Columna | Tipo PostgreSQL | Restricciones | Descripción |
+|---|---|---|---|
+| `scope` | `TEXT` | `NOT NULL`, `CHECK IN ('familia_buscar_dni_ip','familia_buscar_dni_dni','familia_subir_pago_ip','familia_subir_pago_dni')` | Ámbito de limitación. |
+| `subject_hash` | `TEXT` | `NOT NULL`, `CHECK ~ '^[0-9a-f]{64}$'` | Hash HMAC-SHA256 del sujeto (IP confiable o DNI). |
+| `attempt_count` | `INTEGER` | `NOT NULL DEFAULT 1 CHECK (attempt_count >= 0)` | Cantidad de intentos dentro de la ventana. |
+| `window_started_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT clock_timestamp()` | Inicio de la ventana deslizante. |
+| `blocked_until` | `TIMESTAMPTZ` | `NULL` | Fecha de fin de bloqueo si superó el umbral. |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT clock_timestamp()` | Última actualización. |
+| **Primary Key** | `PRIMARY KEY (scope, subject_hash)` | - | Clave primaria compuesta. |
+
+#### 6. `campa_pago_idempotency` (Fase 2 - Seguridad)
+Control atómico de idempotencia con lease renovable (`claim_token` y `lease_expires_at`) y trazabilidad del comprobante asentado (`comprobante_url`) para subidas y transacciones de pagos familiares. **Requiere ejecución manual** de [`docs/sql/2026-campamento-rate-limit.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-rate-limit.sql).
+RLS y `FORCE ROW LEVEL SECURITY` habilitados con `REVOKE ALL` a `PUBLIC`, `anon` y `authenticated`, y `GRANT SELECT, INSERT, UPDATE, DELETE` exclusivo a `service_role`. Propietario fijado en `postgres`. Todas las RPCs son `SECURITY DEFINER` con `SET search_path = pg_catalog` estricto (sin `public` ni `pg_temp`), erradicando suplantaciones de funciones/operadores y secuestro por tablas temporales. Todas las referencias a tablas (`public.campa_rate_limits`, `public.campa_pago_idempotency`, `public.pagos`) y types están plenamente cualificadas. Privilegios de esquema: `REVOKE CREATE ON SCHEMA public FROM PUBLIC, anon, authenticated, service_role;` y `GRANT USAGE` restringido a roles que lo requieren (`anon`, `authenticated`, `service_role`). La limpieza de expirados está desacoplada del camino crítico mediante funciones dedicadas con `FOR UPDATE SKIP LOCKED`.
+
+| Columna | Tipo PostgreSQL | Restricciones | Descripción |
+|---|---|---|---|
+| `idempotency_key` | `TEXT` | `PRIMARY KEY`, `CHECK ~ '^[0-9a-f]{64}$'` | Hash HMAC-SHA256 de la operación (`campa_pago_idempotency.v1`: participantes `dni:monto` ordenados + modalidad de pago + SHA-256 del archivo). |
+| `claim_token` | `TEXT` | `NOT NULL`, `CHECK ~ '^[0-9a-f]{64}$'` | Token criptográfico aleatorio único por intento para control de lease concurrente. |
+| `status` | `TEXT` | `NOT NULL CHECK IN ('PROCESSING', 'COMPLETED')` | Estado del procesamiento. |
+| `comprobante_url` | `TEXT` | `NULL` | URL pública del comprobante confirmado al pasar a `COMPLETED` (`NULL` mientras está `PROCESSING`). |
+| `lease_expires_at` | `TIMESTAMPTZ` | `NOT NULL` | Expiración del lease exclusivo concedido a `claim_token`. |
+| `created_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT clock_timestamp()` | Creación de la reserva. |
+| `updated_at` | `TIMESTAMPTZ` | `NOT NULL DEFAULT clock_timestamp()` | Última renovación o cambio de estado. |
+| `expires_at` | `TIMESTAMPTZ` | `NOT NULL` | Expiración total (TTL) de la clave. |
+
+**Inventario de Funciones RPC asociadas a Fase 2 (8 funciones exactas, parámetros y columnas retornadas reales):**
+- `campa_check_and_increment_rate_limit(p_scope TEXT, p_subject_hash TEXT, p_max_attempts INTEGER, p_window_seconds INTEGER, p_block_seconds INTEGER)`: `TABLE(allowed BOOLEAN, remaining INTEGER, retry_after_seconds INTEGER)`
+- `campa_claim_pago_idempotency(p_idempotency_key TEXT, p_claim_token TEXT, p_lease_seconds INTEGER, p_ttl_seconds INTEGER)`: `TABLE(acquired BOOLEAN, current_status TEXT)`
+- `campa_renew_pago_idempotency_lease(p_idempotency_key TEXT, p_claim_token TEXT, p_lease_seconds INTEGER)`: `TABLE(renewed BOOLEAN, current_status TEXT, error_code TEXT)`
+- `campa_registrar_pagos_familia_atomico(p_idempotency_key TEXT, p_claim_token TEXT, p_items JSONB, p_comprobante_url TEXT, p_observaciones TEXT, p_contacto_telefono TEXT, p_es_efectivo BOOLEAN, p_recibido_por TEXT)`: `TABLE(committed BOOLEAN, inserted_count INTEGER, error_code TEXT)`
+- `campa_reconciliar_pago_idempotency(p_idempotency_key TEXT, p_claim_token TEXT, p_wait_for_lock BOOLEAN DEFAULT FALSE, p_comprobante_url TEXT DEFAULT NULL)`: `TABLE(reconciliation_status TEXT, is_confirmed BOOLEAN, can_compensate_storage BOOLEAN, error_code TEXT)`
+- `campa_complete_pago_idempotency(p_idempotency_key TEXT, p_claim_token TEXT, p_success BOOLEAN)`: `TABLE(completed BOOLEAN, previous_status TEXT, error_code TEXT)`
+- `campa_cleanup_expired_idempotency(p_batch_size INTEGER DEFAULT 50)`: `INTEGER` (Mantenimiento por lotes con `FOR UPDATE SKIP LOCKED`; requiere invocación periódica programada o administrativa).
+- `campa_cleanup_expired_rate_limits(p_batch_size INTEGER DEFAULT 50)`: `INTEGER` (Mantenimiento por lotes de registros con `updated_at < now() - 24h` y sin bloqueo activo usando `FOR UPDATE SKIP LOCKED`; requiere invocación periódica programada o administrativa).
+
+> [!NOTE] Criterio de Inventario, Reconciliación y Verificación en Catálogo PostgreSQL
+> 1. **Diferenciación de prefijo:** La base de datos `camrevoc-campa` puede albergar otras funciones legítimas con prefijo `campa_`. La existencia de más de 8 funciones en `WHERE proname LIKE 'campa_%'` **NO constituye automáticamente un fallo**.
+> 2. **Criterios estrictos de fallo de Fase 2:**
+>    - Falta alguna de las 8 funciones con las firmas exactas listadas arriba.
+>    - Persiste alguna sobrecarga obsoleta previa (`campa_claim_pago_idempotency(text, integer)`, `campa_complete_pago_idempotency(text, boolean)` o `campa_reconciliar_pago_idempotency(text, text, boolean)`).
+>    - Alguna de las 8 funciones no tiene `OWNER TO postgres`, no es `SECURITY DEFINER`, no tiene `search_path = pg_catalog`, o concede `EXECUTE` a `PUBLIC`, `anon` o `authenticated`.
+> 3. **Separación estricta de verificación de privilegios:**
+>    - Para roles ordinarios (`anon`, `authenticated`, `service_role`, `postgres`): se verifica el privilegio efectivo mediante `has_function_privilege(role, p.oid, 'EXECUTE')`.
+>    - Para el pseudo-rol `PUBLIC`: **no debe usarse `has_function_privilege('public', ...)`** porque `PUBLIC` no es un rol ordinario en `pg_roles`. Se inspecciona explícitamente el ACL con `pg_catalog.aclexplode(p.proacl)` verificando la ausencia de entradas con `grantee = 0` y `privilege_type = 'EXECUTE'`.
+>    - Sobre el esquema `public`: se valida `has_schema_privilege('service_role', 'public', 'CREATE') = false` y mediante `aclexplode(n.nspacl)` que `grantee = 0` no posea `CREATE`.
+> 4. **Garantía de reconciliación sin huérfanos ni pérdida de comprobantes confirmados:**
+>    - `campa_reconciliar_pago_idempotency` verifica simultáneamente bajo advisory lock transaccional: (a) `claim_token`, (b) `campa_pago_idempotency.comprobante_url` y (c) `EXISTS (SELECT 1 FROM public.pagos WHERE comprobante_url = ...)`.
+>    - Si un intento A perdió su lease y un intento B completó la operación con otro archivo, A recibe `SUPERSEDED_COMPLETED` con `can_compensate_storage = true` únicamente para su propio archivo no referenciado, evitando dejar huérfanos sin borrar jamás un comprobante vinculado a `public.pagos`.
+> 5. **Diferenciación estricta entre pruebas con mocks y pruebas contra PostgreSQL real:**
+>    - [`test/security-fase-2-campamentos.mjs`](file:///mnt/HDD/proyectos/camrevoc-pollos/test/security-fase-2-campamentos.mjs) ejecuta pruebas determinísticas en memoria en Node.js (mocks de red, encabezados, Storage y catálogo simulado).
+>    - [`test/postgres-integration-fase-2.mjs`](file:///mnt/HDD/proyectos/camrevoc-pollos/test/postgres-integration-fase-2.mjs) ejecuta la migración real y pruebas multiproceso de concurrencia y privilegios contra una instancia PostgreSQL 16+ descartable (`PG_TEST_DATABASE_URL`).
+
 ### Storage
 - **Bucket:** `comprobantes-campa`
-- **Configuración:** Público.
-- **Acceso:** Subida gestionada en el servidor por el Server Action `subirPagoFamilia` o `registrarPagoCampamento` usando el cliente con Service Role. Los archivos se estructuran en carpetas `familias/{timestamp}-{filename}` o `{etapaNum}/{inscriptoId}/{timestamp}-{filename}`.
+- **Configuración:** **Privado (`public = false`)**, sin políticas RLS de lectura ni escritura en `storage.objects` para `anon` ni `authenticated`. Endurecimiento de privacidad (`public = FALSE`), tope de `10 MB` (`file_size_limit = 10485760`) y lista cerrada de MIME (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`) preparado en [`docs/sql/2026-campamento-storage-hardening.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-storage-hardening.sql) (pendiente de ejecución manual).
+- **Acceso:**
+  - **Portal familiar (`/campamento/pagos`):** Subida directa autorizada de hasta `10 MB`. El Server Action `prepararSubidaPagoFamilia` valida `pagoToken`, montos, extensión y cabecera mágica, reclama idempotencia y emite una URL firmada efímera de un solo uso (`createSignedUploadUrl` con `upsert: false`) hacia `familias/{timestamp}-{hmac24}.{ext}` junto a un `uploadAuthToken` HMAC-SHA256. Tras el `PUT` directo desde el navegador, `confirmarSubidaPagoFamilia` descarga y verifica en servidor tamaño real, magic bytes y `SHA-256` antes de asentar los pagos en PostgreSQL.
+  - **Coordinación (`/campamento/etapa/[etapa]`):** Subida en servidor mediante `registrarPagoCampamento` en `{etapaNum}/{inscriptoId}/{timestamp}-{filename}`. La lectura de comprobantes se realiza mediante `obtenerUrlFirmadaComprobanteCoordinador(pagoId)` (`src/app/campamento/actions/comprobantes-privados.ts`), que valida `getCampaSession()`, verifica en base de datos que el pago pertenece a un inscripto de la etapa autorizada y genera una URL firmada temporal (`createSignedUrl(path, 120)`, vencimiento 120 segundos).
+  - **Tesorería / Admin General (`/campamento/admin-general`):** La lectura se realiza mediante `obtenerUrlFirmadaComprobanteAdminGeneral(pagoId)`, validando `verificarAdminGeneralSession()` y generando una URL firmada temporal de 120 segundos.
+  - **Referencias históricas y comprobantes compartidos:** `public.pagos.comprobante_url` se conserva sin sobrescribir con URLs temporales firmadas para preservar la agrupación de comprobantes compartidos entre hermanos en Admin General; `extraerPathComprobanteCampamento` (`src/lib/campamento/comprobante-storage.ts`) extrae y valida de forma segura el path interno del bucket tanto desde URLs públicas históricas del proyecto como desde paths relativos (`familias/...` o `[1-7]/...`), rechazando dominios externos, buckets distintos o traversal (`..`).
 
 ---
 
@@ -192,7 +252,7 @@ Registro dinámico de nombres de coordinadores que han ingresado a cada etapa pa
 El archivo [docs/campamento-schema.sql](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/campamento-schema.sql) es un documento histórico y de referencia parcial. Presenta las siguientes diferencias con el código real en producción:
 
 1. **Columna `fecha` en `pagos`:** La documentación histórica mencionaba una columna `fecha`; en base de datos y código TypeScript solo existe `created_at`.
-2. **Defaults de `pagos`:** El SQL histórico define `DEFAULT 'APROBADO'` y `DEFAULT 'COORDINADOR'`. Cuando una familia sube un comprobante mediante el Server Action, el código sobreescribe explícitamente `estado: 'PENDIENTE'` y `subido_por: 'FAMILIA'`.
+2. **Defaults de `pagos`:** El SQL histórico define `DEFAULT 'APROBADO'` y `DEFAULT 'COORDINADOR'`. Cuando una familia sube un comprobante, `campa_registrar_pagos_familia_atomico` inserta explícitamente `estado: 'PENDIENTE'` y `subido_por: 'FAMILIA'`.
 3. **Tipo de datos de `etapa`:** En algunos borradores se asumió `INTEGER CHECK (etapa BETWEEN 1 AND 7)`. En el código real y en el SQL definitivo, `etapa` es `TEXT` tanto en `etapas_pines` como en `coordinadores_etapa`.
-4. **Vistas SQL:** La vista mencionada en documentos anteriores `vista_inscriptos_saldos` **no existe** en la base de datos. Todos los cálculos contables (total abonado, saldo restante y estado `PENDIENTE/PARCIAL/PAGADO`) se calculan en memoria en los Server Actions de Next.js.
-5. **RLS:** Las políticas de Row Level Security para `camrevoc-campa` no están plasmadas en el archivo SQL y figuran como `NO DOCUMENTADO`.
+4. **Vistas SQL:** La vista obsoleta `vista_inscriptos_saldos` fue eliminada formalmente mediante [`docs/sql/2026-campamento-rls-remediation.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-rls-remediation.sql). Todos los cálculos contables se realizan en los Server Actions de Next.js.
+5. **RLS:** Remediado para las tablas base en [`docs/sql/2026-campamento-rls-remediation.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-rls-remediation.sql) y para las tablas/RPCs de Fase 2 en [`docs/sql/2026-campamento-rate-limit.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-rate-limit.sql) (`ENABLE` + `FORCE ROW LEVEL SECURITY` y acceso exclusivo para `service_role`).

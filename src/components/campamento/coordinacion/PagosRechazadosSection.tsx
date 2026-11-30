@@ -2,8 +2,6 @@
 
 import { useState, useTransition } from "react";
 import {
-  FileText,
-  ExternalLink,
   MessageCircle,
   CheckCircle,
   XCircle,
@@ -15,6 +13,7 @@ import {
 import type { PagoRechazadoRevision } from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
 import { aprobarPagoCampamento } from "@/app/campamento/actions/coordinacion-pagos";
+import VerComprobanteButton from "@/components/campamento/VerComprobanteButton";
 
 interface PagosRechazadosSectionProps {
   pagos: PagoRechazadoRevision[];
@@ -198,16 +197,14 @@ export default function PagosRechazadosSection({
                 {/* Enlace al comprobante */}
                 {pago.comprobante_url ? (
                   <div>
-                    <a
-                      href={pago.comprobante_url}
-                      target="_blank"
-                      rel="noreferrer"
+                    <VerComprobanteButton
+                      pagoId={pago.id}
+                      rol="coordinador"
+                      label="Ver comprobante adjunto"
                       className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:border-slate-300 hover:bg-white transition-colors"
-                    >
-                      <FileText className="h-3.5 w-3.5 text-slate-500" />
-                      <span>Ver comprobante adjunto</span>
-                      <ExternalLink className="h-3 w-3 text-slate-400" />
-                    </a>
+                      fileIconClassName="h-3.5 w-3.5 text-slate-500"
+                      externalIconClassName="h-3 w-3 text-slate-400"
+                    />
                   </div>
                 ) : (
                   <p className="text-[11px] text-slate-400 italic">Sin archivo adjunto</p>

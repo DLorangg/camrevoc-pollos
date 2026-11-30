@@ -20,12 +20,12 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
 - **Estado Actual:** Implementado y verificado en `next.config.ts`.
 - **Deuda Técnica:** Algunas llamadas a `revalidatePath` en Server Actions de Pollos conservaban la ruta legacy `"/admin"` en lugar de `"/pollos/admin"`.
 
-### ADR-03: Subida de Comprobantes: Cliente Directo (Pollos) vs. Server Action (Campamentos)
-- **Categoría:** Integración de Storage.
-- **Contexto:** En Pollos se implementó primero la subida directa desde el navegador mediante `@supabase/ssr` con la clave anónima pública (`anon key`), enviando solo las URLs al Server Action. En Campamentos, para no exponer credenciales públicas adicionales en el cliente, se canalizó la subida como `FormData` mediante Server Actions con la `service_role` key.
-- **Decisión:** Mantener ambas estrategias según su módulo por estabilidad operativa.
-- **Estado Actual:** Coexisten de forma asimétrica pero funcional.
-- **Deuda Técnica:** Asimetría arquitectónica entre módulos.
+### ADR-03: Subida de Comprobantes: Cliente Anónimo (Pollos) vs. Subida Directa con URL Firmada Autorizada (Campamentos)
+- **Categoría:** Integración de Storage / Seguridad.
+- **Contexto:** En Pollos se implementó la subida directa desde el navegador mediante `@supabase/ssr` con la clave anónima pública (`anon key`). En Campamentos se evitó exponer credenciales públicas del proyecto `camrevoc-campa` en el cliente, pero enviar el binario dentro de un `FormData` de Server Action chocaba con el límite por defecto de 1 MB de Next.js y el límite de 4,5 MB de payload en funciones serverless de Vercel, impidiendo admitir comprobantes de hasta 10 MB.
+- **Decisión:** En Campamentos (`/campamento/pagos`), el bucket `comprobantes-campa` pasa a **privado (`public = false`)** sin políticas de lectura ni escritura para `anon`/`authenticated`. Para la carga familiar, el servidor autoriza cada operación en `prepararSubidaPagoFamilia` (validando `pagoToken`, rate limits, montos, extensión y cabecera mágica, y reclamando idempotencia) y emite con `service_role` una URL firmada efímera de un solo uso (`createSignedUploadUrl` con `upsert: false`) sobre un path controlado por el servidor (`familias/{timestamp}-{hmac}.{ext}`), sin exponer `service_role` ni `anon key` al navegador. Luego del `PUT` directo a Storage, `confirmarSubidaPagoFamilia` verifica en el servidor el tamaño real (`<= 10 MB`), los magic bytes y el `SHA-256` del objeto almacenado antes de insertar los pagos en PostgreSQL. Para la visualización por Coordinación y Tesorería, el servidor valida la sesión y la autorización del `pagoId` en base de datos y emite una URL firmada de lectura temporal (`createSignedUrl(path, 120)`, 120 segundos), soportando tanto referencias históricas como nuevos comprobantes sin sobrescribir `pagos.comprobante_url`.
+- **Estado Actual:** Implementado en código local; migración de bucket privado y endurecimiento documentada en `docs/sql/2026-campamento-storage-hardening.sql` (pendiente de ejecución manual).
+- **Deuda Técnica:** Asimetría arquitectónica controlada entre Pollos y Campamentos.
 
 ---
 
@@ -158,6 +158,17 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
   6. Exportación a Excel (`.xlsx`): reutiliza `xlsx` generando el archivo en el servidor con DNI formateado como texto (`t: 's'`, `z: '@'`) para preservar ceros iniciales, filtros cruzados por campamento/etapa y orden alfabético.
 - **Estado Actual:** Resuelto / Implementado.
 
+### ADR-20: Evaluación de Privacidad en Búsqueda Familiar por DNI y Contramedidas de Fase 2
+- **Categoría:** Seguridad / Privacidad / Campamentos.
+- **Contexto:** En `/campamento/pagos`, las familias buscan por DNI sin login previo. Aunque el DNI es un identificador administrativo de amplio conocimiento en el entorno escolar/pastoral y no constituye autenticación de identidad, se requería garantizar la privacidad de los menores sin interrumpir la autogestión de pagos de las familias.
+- **Decisión:**
+  1. **Preservación del flujo por DNI:** Se mantiene la búsqueda familiar mediante DNI sin imponer cuentas de usuario ni contraseñas obligatorias para las familias en la temporada 2027.
+  2. **Allowlist estricta de campos públicos (DTO):** Se eliminó el `select("*")` en `buscarInscriptoPorDni`. Quedan estrictamente excluidos de la respuesta: régimen alimentario, detalles médicos/alergias (`detalle_alimentario`), vulnerabilidad económica (`dificultad_pago`), voluntad de donación (`quiere_aportar`, `contacto_donacion`), UUIDs internos (`id` de inscriptos y de pagos), `observaciones` de pagos y notas internas de coordinación en `motivo_rechazo`.
+  3. **Campos expuestos por diseño (`InscriptoFamiliaPublicoDTO`):** `dni`, `nombre`, `apellido`, `etapa`, `destino`, `tarifa`, `totalAbonado`, `saldoPendiente`, `pagosPendientes` (`monto`, `created_at`), `montoPendienteTotal`, `pagoRechazado` (`motivo` financiero saneado, `fecha`) y `pagoToken`. Se asume el riesgo residual de que un tercero con el DNI del participante pueda deducir si asiste al campamento, a qué destino y su situación financiera.
+  4. **Protección perimetral, privacidad de comprobantes e integridad:** Rate limiting dual independiente en PostgreSQL por IP confiable (con canonicalización RFC 5952 para IPv6 y modo degradado explícito auditado por DNI sin bucket global cuando no existe IP confiable) y por DNI (`campa_rate_limits`), capability token temporal firmado con HMAC-SHA256 (`pagoToken`, 30 min), bucket privado `comprobantes-campa` (`public = false`) con lectura autenticada exclusivamente mediante URLs firmadas temporales de 120 segundos emitidas desde el servidor previa verificación de sesión y etapa (`comprobantes-privados.ts`), subida directa de hasta 10 MB mediante URL firmada autorizada por servidor con verificación criptográfica post-subida de magic bytes y `SHA-256`, e idempotencia transaccional con reconciliación serializada en PostgreSQL (`campa_pago_idempotency` y `campa_reconciliar_pago_idempotency` verificando `claim_token`, `comprobante_url` y ausencia de referencias en `public.pagos`).
+  5. **Alternativas de autenticación evaluadas para el futuro:** (a) PIN familiar alfanumérico generado al inscribirse, (b) Magic link o token temporal vía WhatsApp/Email al teléfono registrado, o (c) validación de segundo factor ciego (ej: fecha de nacimiento o últimos 4 dígitos del teléfono informado).
+- **Estado Actual:** Implementado en código local (Fase 2). Scripts SQL (`docs/sql/2026-campamento-rate-limit.sql` y `docs/sql/2026-campamento-storage-hardening.sql`) pendientes de ejecución manual en Supabase `camrevoc-campa`.
+
 ---
 
 ## 4. Matriz de Estado de Decisiones
@@ -182,3 +193,4 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
 | ADR-16 | Cierre automático de venta de pollos por stock máximo (288 unidades) | Pollos | Resuelto / Implementado (script SQL pendiente de ejecución) |
 | ADR-17 | Convivencia Familiar 2026 como módulo independiente | Convivencia | Implementado (migración SQL pendiente de ejecución manual) |
 | ADR-18 | Panel General de Consulta y Exportación de Campamentos 2027 | Campamentos | Resuelto / Implementado |
+| ADR-20 | Evaluación de privacidad por DNI y contramedidas Fase 2 | Campamentos | Implementado en código local (scripts SQL pendientes de ejecución) |
