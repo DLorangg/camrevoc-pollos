@@ -359,12 +359,33 @@ export async function obtenerDatosAdminGeneral(): Promise<{
 
 // ─── Exportación a Excel (.xlsx) ─────────────────────────────────────────────
 
+export type ColumnaExportacionCampamento =
+  | "apellido"
+  | "nombre"
+  | "dni"
+  | "destino"
+  | "etapa"
+  | "rol"
+  | "tarifa"
+  | "totalPagado"
+  | "saldoRestante"
+  | "estadoPago"
+  | "montoPendienteRevision"
+  | "dificultadPago"
+  | "regimenAlimentario"
+  | "detalleAlimentario"
+  | "ultimoTelefono"
+  | "fechaUltimoTelefono"
+  | "quiereAportar"
+  | "contactoDonacion";
+
 export interface FiltrosExportacionCampamento {
   destino?: string; // "Junín" | "Regina" | "" (Todos)
   etapa?: string; // "1".."7" | "" (Todas)
   rol?: string; // "TODOS" | rol real presente en los datos
   estadoPago?: string[]; // Los estados seleccionados se combinan con OR
   busqueda?: string;
+  columnas?: ColumnaExportacionCampamento[];
 }
 
 export interface ExportarCampamentoResult {
@@ -446,57 +467,42 @@ export async function exportarCampamentoExcelAction(
       return a.nombre.localeCompare(b.nombre, "es", { sensitivity: "base" });
     });
 
-    // Armar filas para Excel con encabezados claros y descriptivos
-    const headers = [
-      "Apellido",
-      "Nombre",
-      "DNI",
-      "Campamento",
-      "Etapa",
-      "Rol",
-      "Tarifa Base",
-      "Total Abonado (Aprobado)",
-      "Saldo Pendiente",
-      "Estado Contable",
-      "Pagos en Revisión ($)",
-      "Dificultad de Pago",
-      "Régimen Alimentario",
-      "Detalle Alimentario",
-      "Último Teléfono Informado",
-      "Fecha Último Teléfono",
-      "Quiere Aportar",
-      "Contacto Donación",
-    ];
-
-    const rows = [
-      headers,
-      ...inscriptos.map((i) => [
-        i.apellido.trim(),
-        i.nombre.trim(),
-        String(i.dni).trim(),
-        i.destino,
-        i.etapa,
-        i.rol,
-        Number(i.tarifa) || 0,
-        i.totalPagado,
-        i.saldoRestante,
-        i.estadoPago,
-        i.montoPendienteRevision,
-        i.dificultad_pago ? "Sí" : "No",
-        i.regimen_alimentario,
-        i.detalle_alimentario ? i.detalle_alimentario.trim() : "Ninguno",
-        i.ultimoTelefono ? i.ultimoTelefono.telefono : "Sin teléfono registrado",
-        i.ultimoTelefono ? formatFecha(i.ultimoTelefono.fecha) : "-",
-        i.quiere_aportar ? "Sí" : "No",
-        i.contacto_donacion ? i.contacto_donacion.trim() : "-",
-      ]),
-    ];
+    // Columnas permitidas: el cliente solo puede elegir dentro de esta lista explícita.
+    const definiciones: Record<ColumnaExportacionCampamento, { header: string; width: number; value: (i: InscriptoAdminGeneral) => string | number }> = {
+      apellido: { header: "Apellido", width: 22, value: (i) => i.apellido.trim() },
+      nombre: { header: "Nombre", width: 22, value: (i) => i.nombre.trim() },
+      dni: { header: "DNI", width: 14, value: (i) => String(i.dni).trim() },
+      destino: { header: "Campamento", width: 18, value: (i) => i.destino },
+      etapa: { header: "Etapa", width: 14, value: (i) => i.etapa },
+      rol: { header: "Rol", width: 16, value: (i) => i.rol },
+      tarifa: { header: "Tarifa base", width: 16, value: (i) => Number(i.tarifa) || 0 },
+      totalPagado: { header: "Total abonado (aprobado)", width: 22, value: (i) => i.totalPagado },
+      saldoRestante: { header: "Saldo pendiente", width: 18, value: (i) => i.saldoRestante },
+      estadoPago: { header: "Estado contable", width: 18, value: (i) => i.estadoPago },
+      montoPendienteRevision: { header: "Pagos en revisión ($)", width: 20, value: (i) => i.montoPendienteRevision },
+      dificultadPago: { header: "Dificultad de pago", width: 18, value: (i) => i.dificultad_pago ? "Sí" : "No" },
+      regimenAlimentario: { header: "Régimen alimentario", width: 20, value: (i) => i.regimen_alimentario },
+      detalleAlimentario: { header: "Detalle alimentario", width: 30, value: (i) => i.detalle_alimentario ? i.detalle_alimentario.trim() : "Ninguno" },
+      ultimoTelefono: { header: "Último teléfono informado", width: 24, value: (i) => i.ultimoTelefono ? i.ultimoTelefono.telefono : "Sin teléfono registrado" },
+      fechaUltimoTelefono: { header: "Fecha último teléfono", width: 22, value: (i) => i.ultimoTelefono ? formatFecha(i.ultimoTelefono.fecha) : "-" },
+      quiereAportar: { header: "Quiere aportar", width: 15, value: (i) => i.quiere_aportar ? "Sí" : "No" },
+      contactoDonacion: { header: "Contacto donación", width: 24, value: (i) => i.contacto_donacion ? i.contacto_donacion.trim() : "-" },
+    };
+    const columnasDisponibles = Object.keys(definiciones) as ColumnaExportacionCampamento[];
+    const columnasSolicitadas = filtros.columnas?.length ? filtros.columnas : columnasDisponibles;
+    const columnas = columnasDisponibles.filter((columna) => columnasSolicitadas.includes(columna));
+    if (columnas.length === 0) {
+      return { ok: false, error: "Seleccioná al menos una columna para exportar." };
+    }
+    const headers = columnas.map((columna) => definiciones[columna].header);
+    const rows = [headers, ...inscriptos.map((i) => columnas.map((columna) => definiciones[columna].value(i)))];
 
     const ws = XLSX.utils.aoa_to_sheet(rows);
 
-    // Configurar celdas de DNI (Columna C, index 2) como texto para preservar ceros
-    for (let r = 1; r <= inscriptos.length; r++) {
-      const cellRef = XLSX.utils.encode_cell({ c: 2, r });
+    // Configurar DNI como texto para preservar ceros iniciales, esté donde esté.
+    const indiceDni = columnas.indexOf("dni");
+    for (let r = 1; indiceDni >= 0 && r <= inscriptos.length; r++) {
+      const cellRef = XLSX.utils.encode_cell({ c: indiceDni, r });
       if (ws[cellRef]) {
         ws[cellRef].t = "s";
         ws[cellRef].z = "@";
@@ -504,26 +510,7 @@ export async function exportarCampamentoExcelAction(
     }
 
     // Configurar anchos sugeridos de columnas
-    ws["!cols"] = [
-      { wch: 22 }, // Apellido
-      { wch: 22 }, // Nombre
-      { wch: 14 }, // DNI
-      { wch: 14 }, // Campamento
-      { wch: 14 }, // Etapa
-      { wch: 16 }, // Rol
-      { wch: 14 }, // Tarifa
-      { wch: 22 }, // Abonado
-      { wch: 16 }, // Saldo
-      { wch: 16 }, // Estado Contable
-      { wch: 20 }, // Revisión
-      { wch: 18 }, // Dificultad
-      { wch: 20 }, // Régimen
-      { wch: 30 }, // Detalle Alimentario
-      { wch: 24 }, // Último Teléfono
-      { wch: 22 }, // Fecha Teléfono
-      { wch: 15 }, // Donación
-      { wch: 24 }, // Contacto Donación
-    ];
+    ws["!cols"] = columnas.map((columna) => ({ wch: definiciones[columna].width }));
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Inscriptos Campamentos 2027");
