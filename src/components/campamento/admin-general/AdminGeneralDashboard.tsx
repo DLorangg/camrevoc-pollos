@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -38,6 +38,50 @@ interface AdminGeneralDashboardProps {
 }
 
 type FiltroDestino = "TODOS" | "Junín" | "Regina";
+type ExportColumn =
+  | "apellido"
+  | "nombre"
+  | "dni"
+  | "destino"
+  | "etapa"
+  | "rol"
+  | "tarifa"
+  | "totalPagado"
+  | "saldoRestante"
+  | "estadoPago"
+  | "montoPendienteRevision"
+  | "dificultadPago"
+  | "regimenAlimentario"
+  | "detalleAlimentario"
+  | "ultimoTelefono"
+  | "fechaUltimoTelefono"
+  | "quiereAportar"
+  | "contactoDonacion";
+type PerfilExportacion = "rendicion" | "administrativa" | "personalizada";
+
+const COLUMNAS_EXPORTACION: { key: ExportColumn; label: string }[] = [
+  { key: "apellido", label: "Apellido" },
+  { key: "nombre", label: "Nombre" },
+  { key: "dni", label: "DNI" },
+  { key: "destino", label: "Campamento" },
+  { key: "etapa", label: "Etapa" },
+  { key: "rol", label: "Rol" },
+  { key: "tarifa", label: "Tarifa base" },
+  { key: "totalPagado", label: "Total abonado (aprobado)" },
+  { key: "saldoRestante", label: "Saldo pendiente" },
+  { key: "estadoPago", label: "Estado contable" },
+  { key: "montoPendienteRevision", label: "Pagos en revisión ($)" },
+  { key: "dificultadPago", label: "Dificultad de pago" },
+  { key: "regimenAlimentario", label: "Régimen alimentario" },
+  { key: "detalleAlimentario", label: "Detalle alimentario" },
+  { key: "ultimoTelefono", label: "Último teléfono informado" },
+  { key: "fechaUltimoTelefono", label: "Fecha último teléfono" },
+  { key: "quiereAportar", label: "Quiere aportar" },
+  { key: "contactoDonacion", label: "Contacto donación" },
+];
+const COLUMNAS_RENDICION: ExportColumn[] = ["apellido","nombre","dni","destino","etapa","estadoPago","totalPagado"];
+const COLUMNAS_ADMINISTRATIVAS: ExportColumn[] = ["apellido", "nombre", "dni", "destino", "etapa", "rol", "tarifa", "totalPagado", "saldoRestante", "estadoPago", "montoPendienteRevision", "dificultadPago", "regimenAlimentario", "detalleAlimentario", "ultimoTelefono", "fechaUltimoTelefono", "quiereAportar", "contactoDonacion"];
+const STORAGE_EXPORTACION = "camrevoc-admin-general-exportacion-v1";
 type FiltroEstadoPago =
   | "TODOS"
   | "PAGADOS"
@@ -70,6 +114,48 @@ export default function AdminGeneralDashboard({
   // Estados de acciones
   const [isLoggingOut, startLogout] = useTransition();
   const [isExporting, setIsExporting] = useState(false);
+  const [mostrarConfigExportacion, setMostrarConfigExportacion] = useState(false);
+  const [perfilExportacion, setPerfilExportacion] = useState<PerfilExportacion>("rendicion");
+  const [columnasExportacion, setColumnasExportacion] = useState<ExportColumn[]>(COLUMNAS_RENDICION);
+  const [configExportacionCargada, setConfigExportacionCargada] = useState(false);
+
+  useEffect(() => {
+    try {
+      const guardada = window.localStorage.getItem(STORAGE_EXPORTACION);
+      if (guardada) {
+        const config = JSON.parse(guardada) as { perfil?: PerfilExportacion; columnas?: string[] };
+        const validas = Array.isArray(config.columnas)
+          ? config.columnas.filter((col): col is ExportColumn => COLUMNAS_EXPORTACION.some((item) => item.key === col))
+          : [];
+        if (config.perfil === "rendicion" || config.perfil === "administrativa" || config.perfil === "personalizada") {
+          setPerfilExportacion(config.perfil);
+        }
+        if (validas.length > 0) setColumnasExportacion(validas);
+      }
+    } catch {
+      window.localStorage.removeItem(STORAGE_EXPORTACION);
+    } finally {
+      setConfigExportacionCargada(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!configExportacionCargada) return;
+    window.localStorage.setItem(STORAGE_EXPORTACION, JSON.stringify({ perfil: perfilExportacion, columnas: columnasExportacion }));
+  }, [configExportacionCargada, perfilExportacion, columnasExportacion]);
+
+  const seleccionarPerfilExportacion = (perfil: PerfilExportacion) => {
+    setPerfilExportacion(perfil);
+    if (perfil === "rendicion") setColumnasExportacion(COLUMNAS_RENDICION);
+    if (perfil === "administrativa") setColumnasExportacion(COLUMNAS_ADMINISTRATIVAS);
+  };
+
+  const alternarColumnaExportacion = (columna: ExportColumn) => {
+    setPerfilExportacion("personalizada");
+    setColumnasExportacion((actuales) =>
+      actuales.includes(columna) ? actuales.filter((item) => item !== columna) : [...actuales, columna],
+    );
+  };
   const [exportNotice, setExportNotice] = useState<{
     tipo: "error" | "info" | "success";
     mensaje: string;
@@ -278,6 +364,7 @@ export default function AdminGeneralDashboard({
         rol: filtroRol === FILTRO_ROL_TODOS ? undefined : filtroRol,
         estadoPago: filtroEstado.length > 0 ? filtroEstado : undefined,
         busqueda: busqueda.trim() || undefined,
+        columnas: columnasExportacion,
       });
 
       if (!res.ok) {
@@ -319,6 +406,7 @@ export default function AdminGeneralDashboard({
         tipo: "success",
         mensaje: `Se exportaron ${res.total} inscriptos correctamente a ${res.filename}.`,
       });
+      setMostrarConfigExportacion(false);
     } catch (err) {
       console.error("[handleExportarExcel] Error:", err);
       setExportNotice({
@@ -402,7 +490,7 @@ export default function AdminGeneralDashboard({
 
           <button
             type="button"
-            onClick={handleExportarExcel}
+            onClick={() => setMostrarConfigExportacion(true)}
             disabled={isExporting}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50 transition-colors cursor-pointer shrink-0"
           >
@@ -414,6 +502,58 @@ export default function AdminGeneralDashboard({
             {isExporting ? "Generando Excel…" : "Exportar a Excel (.xlsx)"}
           </button>
         </div>
+
+        {mostrarConfigExportacion && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setMostrarConfigExportacion(false); }}>
+            <section role="dialog" aria-modal="true" aria-labelledby="config-exportacion-title" className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-5 shadow-2xl sm:p-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h3 id="config-exportacion-title" className="text-lg font-black text-slate-900">Configurar exportación</h3>
+                  <p className="mt-1 text-xs text-slate-500">Los filtros actuales se mantienen. Acá elegís únicamente qué columnas incluir.</p>
+                </div>
+                <button type="button" onClick={() => setMostrarConfigExportacion(false)} aria-label="Cerrar" className="rounded-lg px-2 py-1 text-slate-500 hover:bg-slate-100">✕</button>
+              </div>
+
+              <div className="mt-5 grid gap-2 sm:grid-cols-3">
+                {([
+                  { id: "rendicion", title: "Rendición de cobros", description: "Para compartir con dirección." },
+                  { id: "administrativa", title: "Administrativa", description: "Todas las columnas disponibles." },
+                  { id: "personalizada", title: "Personalizada", description: "Elegí cada columna." },
+                ] as const).map((perfil) => (
+                  <button key={perfil.id} type="button" onClick={() => seleccionarPerfilExportacion(perfil.id)} className={`rounded-xl border p-3 text-left transition-colors ${perfilExportacion === perfil.id ? "border-emerald-600 bg-emerald-50 ring-1 ring-emerald-600" : "border-slate-200 hover:bg-slate-50"}`}>
+                    <span className="block text-xs font-bold text-slate-900">{perfil.title}</span>
+                    <span className="mt-1 block text-[11px] text-slate-500">{perfil.description}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className="mt-5 flex items-center justify-between gap-3">
+                <h4 className="text-xs font-bold uppercase tracking-wide text-slate-600">Columnas incluidas ({columnasExportacion.length})</h4>
+                <div className="flex gap-3">
+                  <button type="button" onClick={() => { setPerfilExportacion("personalizada"); setColumnasExportacion(COLUMNAS_ADMINISTRATIVAS); }} className="text-xs font-semibold text-emerald-700 hover:underline">Todas</button>
+                  <button type="button" onClick={() => { setPerfilExportacion("personalizada"); setColumnasExportacion([]); }} className="text-xs font-semibold text-slate-500 hover:underline">Ninguna</button>
+                </div>
+              </div>
+              <div className="mt-3 grid gap-2 rounded-xl border border-slate-200 p-3 sm:grid-cols-2">
+                {COLUMNAS_EXPORTACION.map((columna) => (
+                  <label key={columna.key} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50">
+                    <input type="checkbox" checked={columnasExportacion.includes(columna.key)} onChange={() => alternarColumnaExportacion(columna.key)} className="h-4 w-4 rounded border-slate-300 accent-emerald-600" />
+                    {columna.label}
+                  </label>
+                ))}
+              </div>
+              <p className="mt-3 text-[11px] text-slate-500">La configuración queda guardada en este navegador. Los datos de costos y dificultades económicas no se incluyen en el perfil de rendición.</p>
+              <div className="mt-5 flex flex-col-reverse justify-end gap-2 sm:flex-row">
+                <button type="button" onClick={() => setMostrarConfigExportacion(false)} className="rounded-xl border border-slate-200 px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50">Cancelar</button>
+                <button type="button" onClick={handleExportarExcel} disabled={isExporting || columnasExportacion.length === 0} className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 text-xs font-bold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50">
+                  {isExporting ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}
+                  {isExporting ? "Generando Excel…" : "Descargar Excel"}
+                </button>
+              </div>
+              {columnasExportacion.length === 0 && <p className="mt-2 text-right text-xs font-medium text-rose-600">Seleccioná al menos una columna para exportar.</p>}
+            </section>
+          </div>
+        )}
 
         {/* Notificación de Exportación */}
         {exportNotice && (
