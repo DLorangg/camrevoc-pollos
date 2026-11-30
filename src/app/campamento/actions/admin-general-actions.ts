@@ -363,7 +363,7 @@ export interface FiltrosExportacionCampamento {
   destino?: string; // "Junín" | "Regina" | "" (Todos)
   etapa?: string; // "1".."7" | "" (Todas)
   rol?: string; // "TODOS" | rol real presente en los datos
-  estadoPago?: string; // "TODOS" | "PAGADOS" | "PARCIALES" | "PENDIENTES" | "DIFICULTAD" | "REVISION" | "COMPARTIDO"
+  estadoPago?: string[]; // Los estados seleccionados se combinan con OR
   busqueda?: string;
 }
 
@@ -407,20 +407,16 @@ export async function exportarCampamentoExcelAction(
       inscriptos = inscriptos.filter((i) => coincideFiltroRol(i.rol, filtros.rol));
     }
 
-    if (filtros.estadoPago && filtros.estadoPago !== "TODOS") {
-      if (filtros.estadoPago === "PAGADOS") {
-        inscriptos = inscriptos.filter((i) => i.estadoPago === "PAGADO");
-      } else if (filtros.estadoPago === "PARCIALES") {
-        inscriptos = inscriptos.filter((i) => i.estadoPago === "PARCIAL");
-      } else if (filtros.estadoPago === "PENDIENTES") {
-        inscriptos = inscriptos.filter((i) => i.estadoPago === "PENDIENTE");
-      } else if (filtros.estadoPago === "DIFICULTAD") {
-        inscriptos = inscriptos.filter((i) => i.dificultad_pago);
-      } else if (filtros.estadoPago === "REVISION") {
-        inscriptos = inscriptos.filter((i) => i.montoPendienteRevision > 0);
-      } else if (filtros.estadoPago === "COMPARTIDO") {
-        inscriptos = inscriptos.filter((i) => i.tieneComprobanteCompartido);
-      }
+    if (filtros.estadoPago && filtros.estadoPago.length > 0) {
+      const estadosSeleccionados = new Set(filtros.estadoPago);
+      inscriptos = inscriptos.filter((i) =>
+        (estadosSeleccionados.has("PAGADOS") && i.estadoPago === "PAGADO") ||
+        (estadosSeleccionados.has("PARCIALES") && i.estadoPago === "PARCIAL") ||
+        (estadosSeleccionados.has("PENDIENTES") && i.estadoPago === "PENDIENTE") ||
+        (estadosSeleccionados.has("DIFICULTAD") && i.dificultad_pago) ||
+        (estadosSeleccionados.has("REVISION") && i.montoPendienteRevision > 0) ||
+        (estadosSeleccionados.has("COMPARTIDO") && i.tieneComprobanteCompartido)
+      );
     }
 
     if (filtros.busqueda && filtros.busqueda.trim().length > 0) {
@@ -433,7 +429,7 @@ export async function exportarCampamentoExcelAction(
         return (
           nom.includes(q) ||
           ape.includes(q) ||
-          (qDigits.length >= 3 && i.dni.includes(qDigits)) ||
+          (qDigits.length >= 1 && i.dni.replace(/\D/g, "").includes(qDigits)) ||
           (qDigits.length >= 4 && tel.includes(qDigits))
         );
       });
