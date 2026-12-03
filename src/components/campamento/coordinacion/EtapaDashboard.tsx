@@ -21,6 +21,7 @@ import {
   Inbox,
   XCircle,
   ChevronLeft,
+  UserMinus,
 } from "lucide-react";
 import type {
   InscriptoConPagos,
@@ -41,9 +42,12 @@ import GestionPagosModal from "./GestionPagosModal";
 import CambiarPinModal from "./CambiarPinModal";
 import PagosPendientesSection from "./PagosPendientesSection";
 import PagosRechazadosSection from "./PagosRechazadosSection";
+import DarDeBajaModal from "./DarDeBajaModal";
+import BajasDevolucionesSection from "./BajasDevolucionesSection";
 
 interface EtapaDashboardProps {
   inscriptos: InscriptoConPagos[];
+  inscriptosBaja?: InscriptoConPagos[];
   pagosPendientes?: PagoPendienteRevision[];
   pagosRechazados?: PagoRechazadoRevision[];
   metricas: MetricasEtapa;
@@ -53,10 +57,11 @@ interface EtapaDashboardProps {
 }
 
 type FiltroEstado = "TODOS" | "PENDIENTES" | "PARCIALES" | "PAGADOS" | "DIFICULTAD";
-type TabDashboard = "INSCRIPTOS" | "PENDIENTES" | "RECHAZADOS";
+type TabDashboard = "INSCRIPTOS" | "PENDIENTES" | "RECHAZADOS" | "BAJAS";
 
 export default function EtapaDashboard({
   inscriptos,
+  inscriptosBaja = [],
   pagosPendientes = [],
   pagosRechazados = [],
   metricas,
@@ -70,6 +75,7 @@ export default function EtapaDashboard({
   const [filtro, setFiltro] = useState<FiltroEstado>("TODOS");
   const [filtroRol, setFiltroRol] = useState<string>(FILTRO_ROL_TODOS);
   const [inscriptoSeleccionado, setInscriptoSeleccionado] = useState<InscriptoConPagos | null>(null);
+  const [inscriptoBajaTarget, setInscriptoBajaTarget] = useState<InscriptoConPagos | null>(null);
   const [modalPinAbierto, setModalPinAbierto] = useState(false);
   const [esDefaultPin, setEsDefaultPin] = useState(defaultPinInicial);
   const [isLoggingOut, startLogout] = useTransition();
@@ -246,9 +252,13 @@ export default function EtapaDashboard({
               <DollarSign className="h-4 w-4 text-emerald-600" />
             </div>
             <p className="mt-2 text-2xl font-black text-emerald-900 sm:text-3xl">
-              {formatPrecio(metricas.totalRecaudado)}
+              {formatPrecio(metricas.totalRecaudadoNeto)}
             </p>
-            <p className="text-[11px] text-emerald-700 font-medium">En caja de la etapa</p>
+            <p className="text-[11px] text-emerald-700 font-medium">
+              {metricas.totalDevuelto > 0 || metricas.totalDevolucionesPendientes > 0
+                ? `Neto retenido · Hist: ${formatPrecio(metricas.totalCobradoHistorico)} · Dev: ${formatPrecio(metricas.totalDevuelto)}`
+                : "En caja de la etapa"}
+            </p>
           </div>
 
           {/* Presupuestado */}
@@ -343,6 +353,31 @@ export default function EtapaDashboard({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setTabActual("BAJAS")}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              tabActual === "BAJAS"
+                ? "bg-slate-800 text-white shadow-2xs"
+                : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
+          >
+            <UserMinus className="h-4 w-4" />
+            <span>Bajas y devoluciones ({inscriptosBaja.length})</span>
+            {metricas.devolucionesPendientesCount > 0 && (
+              <span
+                className={`ml-1 rounded-full px-2 py-0.5 text-xs font-black ${
+                  tabActual === "BAJAS"
+                    ? "bg-amber-400 text-slate-900"
+                    : "bg-amber-100 text-amber-900 border border-amber-300"
+                }`}
+                title="Devoluciones pendientes"
+              >
+                {metricas.devolucionesPendientesCount} pend.
+              </span>
+            )}
+          </button>
         </div>
 
         {/* Contenido según pestaña seleccionada */}
@@ -357,6 +392,11 @@ export default function EtapaDashboard({
             pagos={pagosRechazados}
             etapaNum={String(etapaConfig.etapaNum)}
             nombreEtapa={etapaConfig.nombreEtapa}
+          />
+        ) : tabActual === "BAJAS" ? (
+          <BajasDevolucionesSection
+            inscriptosBaja={inscriptosBaja}
+            etapaNum={String(etapaConfig.etapaNum)}
           />
         ) : (
           <>
@@ -571,16 +611,27 @@ export default function EtapaDashboard({
                           )}
                         </td>
 
-                        {/* Botón Gestionar Pagos */}
+                        {/* Acciones: Gestionar Pagos + Dar de baja (discreta) */}
                         <td className="px-4 py-3.5 text-right sm:px-6">
-                          <button
-                            type="button"
-                            onClick={() => setInscriptoSeleccionado(item)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-[#009B4D] transition-colors cursor-pointer"
-                          >
-                            <CreditCard className="h-3.5 w-3.5" />
-                            <span>Gestionar Pagos</span>
-                          </button>
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setInscriptoSeleccionado(item)}
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-3 py-1.5 text-xs font-bold text-white shadow-2xs hover:bg-[#009B4D] transition-colors cursor-pointer"
+                            >
+                              <CreditCard className="h-3.5 w-3.5" />
+                              <span>Gestionar Pagos</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setInscriptoBajaTarget(item)}
+                              title="Dar de baja administrativamente"
+                              className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 transition-colors cursor-pointer"
+                            >
+                              <UserMinus className="h-3.5 w-3.5" />
+                              <span className="hidden md:inline">Dar de baja</span>
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -601,6 +652,15 @@ export default function EtapaDashboard({
           coordinadorActual={coordinadorActual}
           etapaNum={String(etapaConfig.etapaNum)}
           onClose={() => setInscriptoSeleccionado(null)}
+        />
+      )}
+
+      {/* Modal de Baja Administrativa */}
+      {inscriptoBajaTarget && (
+        <DarDeBajaModal
+          inscripto={inscriptoBajaTarget}
+          etapaNum={String(etapaConfig.etapaNum)}
+          onClose={() => setInscriptoBajaTarget(null)}
         />
       )}
 

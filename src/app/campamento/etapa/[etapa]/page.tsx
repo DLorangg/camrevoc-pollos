@@ -41,7 +41,7 @@ export default async function EtapaPage({ params }: Props) {
     redirect(`/campamento/etapa/${session.etapaNum}`);
   }
 
-  const { inscriptos, pagosPendientes, pagosRechazados, metricas, etapaConfig, ok, error } = await getInscriptosEtapa(etapaNum);
+  const { inscriptos, inscriptosBaja, pagosPendientes, pagosRechazados, metricas, etapaConfig, ok, error } = await getInscriptosEtapa(etapaNum);
 
   if (!ok || !etapaConfig) {
     return (
@@ -57,6 +57,7 @@ export default async function EtapaPage({ params }: Props) {
   return (
     <EtapaDashboard
       inscriptos={inscriptos}
+      inscriptosBaja={inscriptosBaja}
       pagosPendientes={pagosPendientes}
       pagosRechazados={pagosRechazados}
       metricas={metricas}

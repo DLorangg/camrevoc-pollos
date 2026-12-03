@@ -45,6 +45,9 @@ src/app/
 │   ├── admin-general/           # Panel general consolidado de solo lectura (/campamento/admin-general)
 │   │   ├── page.tsx             # Dashboard general Junín & Regina
 │   │   └── login/page.tsx       # Acceso administrativo con contraseña general (/campamento/admin-general/login)
+│   ├── galeria/[slug]/          # Galería privada de comprobantes protegida por contraseña (/campamento/galeria/[slug])
+│   │   ├── page.tsx             # Puerta de acceso y visor por participante
+│   │   └── archivo/[itemId]/route.ts # Endpoint autenticado de streaming desde Storage privado
 │   └── actions/                 # Server Actions exclusivas de Campamentos
 │
 └── buzos/                       # MÓDULO 3: Buzos 2027 (Elección Colectiva)

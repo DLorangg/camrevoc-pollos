@@ -169,6 +169,27 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
   5. **Alternativas de autenticación evaluadas para el futuro:** (a) PIN familiar alfanumérico generado al inscribirse, (b) Magic link o token temporal vía WhatsApp/Email al teléfono registrado, o (c) validación de segundo factor ciego (ej: fecha de nacimiento o últimos 4 dígitos del teléfono informado).
 - **Estado Actual:** Implementado en código local (Fase 2). Scripts SQL (`docs/sql/2026-campamento-rate-limit.sql` y `docs/sql/2026-campamento-storage-hardening.sql`) pendientes de ejecución manual en Supabase `camrevoc-campa`.
 
+### ADR-21: Bajas Administrativas Lógicas y Devoluciones como Movimientos Independientes
+- **Categoría:** Regla de Negocio / Contabilidad / Campamentos.
+- **Contexto:** Se requiere dar de baja a participantes que no asistirán al campamento (con o sin pagos previos) sin perder trazabilidad histórica ni distorsionar los conteos operativos o la recaudación neta disponible.
+- **Decisión:**
+  1. Baja lógica en `inscriptos` (`estado_inscripcion = 'BAJA'`, `baja_at`, `baja_por`, `baja_motivo`), sin borrado físico de participantes, pagos ni comprobantes.
+  2. La acción de baja y la confirmación de devolución residen **exclusivamente** en el panel de coordinación de etapa (`/campamento/etapa/[etapa]`); Admin General solo visualiza el resumen en modo de solo lectura.
+  3. Las devoluciones se modelan como movimientos independientes en `public.devoluciones` (`PENDIENTE` → `REALIZADA`), creados atómicamente solo si existen pagos aprobados y confirmables una única vez mediante `campa_confirmar_devolucion` con bloqueo `FOR UPDATE`.
+  4. Los conteos activos y exportaciones Excel activas excluyen participantes en estado `BAJA`; la contabilidad separa explícitamente cobrado histórico, devuelto, devoluciones pendientes y recaudación neta efectivamente retenida (`cobrado_historico - devuelto`).
+- **Estado Actual:** Implementado en código; migración [`docs/sql/2026-campamento-bajas-devoluciones.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-bajas-devoluciones.sql) pendiente de ejecución manual en `camrevoc-campa`.
+
+### ADR-22: Galerías Privadas de Comprobantes con Contraseña Independiente y Revocación Inmediata
+- **Categoría:** Seguridad / Privacidad / Exportaciones / Campamentos.
+- **Contexto:** La Casa necesita auditar comprobantes asociados a exportaciones Excel semanas o meses después, manteniendo privado el bucket `comprobantes-campa` y sin exponer datos personales en enlaces ni incluir contraseñas en los archivos Excel.
+- **Decisión:**
+  1. Desde Admin General se seleccionan participantes (individualmente o todos los filtrados) y se genera una galería independiente con `slug` aleatorio de 192 bits sin PII y contraseña aleatoria independiente almacenada únicamente como hash `scrypt` con salt aleatorio.
+  2. Cada galería guarda la lista cerrada de participantes y comprobantes deduplicados por `storage_path` relativo validado (nunca URLs firmadas permanentes), soportando múltiples comprobantes por persona y participantes sin comprobantes.
+  3. El acceso público en `/campamento/galeria/[slug]` aplica rate limiting en PostgreSQL (`galeria_auth_ip` y `galeria_auth_slug`), respuesta genérica uniforme en tiempo constante y cookie de sesión `HttpOnly` firmada con HMAC-SHA256 acotada a `/campamento/galeria/<slug>` y ligada a `session_version`.
+  4. Los archivos se entregan a través de `/campamento/galeria/[slug]/archivo/[itemId]` verificando sesión, estado `ACTIVA`, `session_version` y pertenencia estricta de `itemId` a la galería. Revocar incrementa `session_version` e invalida de inmediato sesiones activas sin borrar comprobantes originales.
+  5. La exportación Excel conserva sus 3 perfiles (`rendicion`, `administrativa`, `personalizada`) y permite agregar la columna `Comprobantes` con el enlace de la galería (jamás la contraseña).
+- **Estado Actual:** Implementado en código; migración [`docs/sql/2026-campamento-galerias-privadas.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-galerias-privadas.sql) pendiente de ejecución manual en `camrevoc-campa`.
+
 ---
 
 ## 4. Matriz de Estado de Decisiones
@@ -194,3 +215,5 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
 | ADR-17 | Convivencia Familiar 2026 como módulo independiente | Convivencia | Implementado (migración SQL pendiente de ejecución manual) |
 | ADR-18 | Panel General de Consulta y Exportación de Campamentos 2027 | Campamentos | Resuelto / Implementado |
 | ADR-20 | Evaluación de privacidad por DNI y contramedidas Fase 2 | Campamentos | Implementado en código local (scripts SQL pendientes de ejecución) |
+| ADR-21 | Bajas administrativas lógicas y devoluciones independientes | Campamentos | Implementado en código (migración SQL pendiente de ejecución manual) |
+| ADR-22 | Galerías privadas de comprobantes con contraseña independiente y revocación | Campamentos | Implementado en código (migración SQL pendiente de ejecución manual) |

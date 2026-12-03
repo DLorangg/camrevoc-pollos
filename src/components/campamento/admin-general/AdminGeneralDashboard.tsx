@@ -18,12 +18,20 @@ import {
   CheckCircle,
   Clock,
   Eye,
+  Images,
+  UserMinus,
 } from "lucide-react";
-import type { InscriptoAdminGeneral, MetricasAdminGeneral } from "@/types/campamento";
+import type {
+  GaleriaAdminResumen,
+  InscriptoAdminGeneral,
+  MetricasAdminGeneral,
+} from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
 import { logoutAdminGeneral } from "@/app/campamento/actions/admin-general-auth";
 import { exportarCampamentoExcelAction } from "@/app/campamento/actions/admin-general-actions";
 import FichaInscriptoModal from "./FichaInscriptoModal";
+import GenerarGaleriaModal from "./GenerarGaleriaModal";
+import GaleriasPrivadasSection from "./GaleriasPrivadasSection";
 import { normalizarEtapa } from "@/config/campamento-coordinadores";
 import {
   FILTRO_ROL_TODOS,
@@ -31,11 +39,16 @@ import {
   contarInscriptosPorRol,
   obtenerRolesDisponibles,
 } from "@/lib/campamento/filtros-inscriptos";
+import { calcularResumenContableSeparado } from "@/lib/campamento/contabilidad";
 
 interface AdminGeneralDashboardProps {
   inscriptos: InscriptoAdminGeneral[];
+  inscriptosBaja?: InscriptoAdminGeneral[];
   metricas: MetricasAdminGeneral;
+  galerias?: GaleriaAdminResumen[];
 }
+
+type TabAdminGeneral = "NOMINA" | "GALERIAS" | "BAJAS";
 
 type FiltroDestino = "TODOS" | "Junín" | "Regina";
 type ExportColumn =
@@ -97,9 +110,14 @@ const TODAS_ETAPAS = ["1ra", "2da", "3ra", "4ta", "5ta", "6ta", "7ma"];
 
 export default function AdminGeneralDashboard({
   inscriptos,
+  inscriptosBaja = [],
   metricas: metricasIniciales,
+  galerias = [],
 }: AdminGeneralDashboardProps) {
   const router = useRouter();
+
+  // Pestaña activa
+  const [tabActual, setTabActual] = useState<TabAdminGeneral>("NOMINA");
 
   // Estados de navegación y filtros
   const [destino, setDestino] = useState<FiltroDestino>("TODOS");
@@ -107,6 +125,10 @@ export default function AdminGeneralDashboard({
   const [filtroRol, setFiltroRol] = useState<string>(FILTRO_ROL_TODOS);
   const [filtroEstado, setFiltroEstado] = useState<FiltroEstadoPago[]>([]);
   const [busqueda, setBusqueda] = useState<string>("");
+
+  // Selección múltiple para galerías privadas y exportación dirigida
+  const [seleccionadosIds, setSeleccionadosIds] = useState<Set<string>>(() => new Set());
+  const [mostrarModalGaleria, setMostrarModalGaleria] = useState(false);
 
   // Ficha individual
   const [inscriptoFichaId, setInscriptoFichaId] = useState<string | null>(null);
@@ -285,7 +307,11 @@ export default function AdminGeneralDashboard({
     if (destino === "TODOS" && etapa === "TODAS") {
       return {
         totalInscriptos: metricasIniciales.totalInscriptos,
-        totalRecaudado: metricasIniciales.totalRecaudado,
+        totalBajas: metricasIniciales.totalBajas,
+        totalRecaudado: metricasIniciales.totalRecaudadoNeto,
+        totalCobradoHistorico: metricasIniciales.totalCobradoHistorico,
+        totalDevuelto: metricasIniciales.totalDevuelto,
+        totalDevolucionesPendientes: metricasIniciales.totalDevolucionesPendientes,
         totalPresupuestado: metricasIniciales.totalPresupuestado,
         totalSaldoPendiente: metricasIniciales.totalSaldoPendiente,
         porcentajeCobranza: metricasIniciales.porcentajeCobranza,
@@ -298,19 +324,21 @@ export default function AdminGeneralDashboard({
       };
     }
 
-    // Si hay filtro de destino o etapa, computar sobre los inscriptos de ese ámbito
-    const inscriptosAmbito = inscriptos.filter((item) => {
+    const perteneceAlAmbito = (item: InscriptoAdminGeneral) => {
       if (destino !== "TODOS" && item.destino !== destino) return false;
       if (etapa !== "TODAS") {
         const numEtapa = normalizarEtapa(etapa);
         if (numEtapa && normalizarEtapa(item.etapa) !== numEtapa) return false;
       }
       return true;
+    };
+
+    const activosAmbito = inscriptos.filter(perteneceAlAmbito);
+    const bajasAmbito = inscriptosBaja.filter(perteneceAlAmbito);
+    const resumen = calcularResumenContableSeparado({
+      inscriptos: [...activosAmbito, ...bajasAmbito],
     });
 
-    let totalRecaudado = 0;
-    let totalPresupuestado = 0;
-    let totalSaldoPendiente = 0;
     let conteoPagados = 0;
     let conteoParciales = 0;
     let conteoPendientes = 0;
@@ -318,11 +346,7 @@ export default function AdminGeneralDashboard({
     let conteoConPagosRevision = 0;
     let totalMontoRevision = 0;
 
-    for (const item of inscriptosAmbito) {
-      totalRecaudado += item.totalPagado;
-      totalPresupuestado += item.tarifa;
-      totalSaldoPendiente += item.saldoRestante;
-
+    for (const item of activosAmbito) {
       if (item.estadoPago === "PAGADO") conteoPagados++;
       else if (item.estadoPago === "PARCIAL") conteoParciales++;
       else conteoPendientes++;
@@ -334,15 +358,16 @@ export default function AdminGeneralDashboard({
       }
     }
 
-    const porcentajeCobranza =
-      totalPresupuestado > 0 ? Math.round((totalRecaudado / totalPresupuestado) * 100) : 0;
-
     return {
-      totalInscriptos: inscriptosAmbito.length,
-      totalRecaudado,
-      totalPresupuestado,
-      totalSaldoPendiente,
-      porcentajeCobranza,
+      totalInscriptos: resumen.totalActivos,
+      totalBajas: resumen.totalBajas,
+      totalRecaudado: resumen.totalRecaudadoNeto,
+      totalCobradoHistorico: resumen.totalCobradoHistorico,
+      totalDevuelto: resumen.totalDevuelto,
+      totalDevolucionesPendientes: resumen.totalDevolucionesPendientes,
+      totalPresupuestado: resumen.totalPresupuestadoActivos,
+      totalSaldoPendiente: resumen.totalSaldoPendienteActivos,
+      porcentajeCobranza: resumen.porcentajeCobranzaActivos,
       conteoPagados,
       conteoParciales,
       conteoPendientes,
@@ -350,10 +375,52 @@ export default function AdminGeneralDashboard({
       conteoConPagosRevision,
       totalMontoRevision,
     };
-  }, [inscriptos, destino, etapa, metricasIniciales]);
+  }, [inscriptos, inscriptosBaja, destino, etapa, metricasIniciales]);
 
-  // Manejo de Exportación a Excel
-  const handleExportarExcel = async () => {
+  // Selección múltiple helpers
+  const toggleSeleccion = (id: string) => {
+    setSeleccionadosIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const todosFiltradosSeleccionados =
+    inscriptosFiltrados.length > 0 &&
+    inscriptosFiltrados.every((item) => seleccionadosIds.has(item.id));
+
+  const toggleSeleccionarTodosFiltrados = () => {
+    setSeleccionadosIds((prev) => {
+      const next = new Set(prev);
+      if (todosFiltradosSeleccionados) {
+        for (const item of inscriptosFiltrados) {
+          next.delete(item.id);
+        }
+      } else {
+        for (const item of inscriptosFiltrados) {
+          next.add(item.id);
+        }
+      }
+      return next;
+    });
+  };
+
+  const limpiarSeleccion = () => {
+    setSeleccionadosIds(new Set());
+  };
+
+  const inscriptosSeleccionadosLista = useMemo(
+    () => inscriptos.filter((item) => seleccionadosIds.has(item.id)),
+    [inscriptos, seleccionadosIds],
+  );
+
+  // Manejo de Exportación a Excel (con o sin galería privada)
+  const ejecutarDescargaExcel = async (opcionesExtra?: {
+    galeriaUrl?: string;
+    inscriptoIds?: string[];
+  }) => {
     setExportNotice(null);
     setIsExporting(true);
 
@@ -365,6 +432,8 @@ export default function AdminGeneralDashboard({
         estadoPago: filtroEstado.length > 0 ? filtroEstado : undefined,
         busqueda: busqueda.trim() || undefined,
         columnas: columnasExportacion,
+        inscriptoIds: opcionesExtra?.inscriptoIds,
+        galeriaUrl: opcionesExtra?.galeriaUrl,
       });
 
       if (!res.ok) {
@@ -404,7 +473,9 @@ export default function AdminGeneralDashboard({
 
       setExportNotice({
         tipo: "success",
-        mensaje: `Se exportaron ${res.total} inscriptos correctamente a ${res.filename}.`,
+        mensaje: opcionesExtra?.galeriaUrl
+          ? `Se exportaron ${res.total} inscriptos con enlace a la galería privada (sin contraseña) en ${res.filename}.`
+          : `Se exportaron ${res.total} inscriptos correctamente a ${res.filename}.`,
       });
       setMostrarConfigExportacion(false);
     } catch (err) {
@@ -418,11 +489,17 @@ export default function AdminGeneralDashboard({
     }
   };
 
-  // Inscripto seleccionado para la Ficha Individual
+  const handleExportarExcel = () => ejecutarDescargaExcel();
+
+  // Inscripto seleccionado para la Ficha Individual (busca en activos y bajas)
   const inscriptoFicha = useMemo(() => {
     if (!inscriptoFichaId) return null;
-    return inscriptos.find((i) => i.id === inscriptoFichaId) || null;
-  }, [inscriptos, inscriptoFichaId]);
+    return (
+      inscriptos.find((i) => i.id === inscriptoFichaId) ||
+      inscriptosBaja.find((i) => i.id === inscriptoFichaId) ||
+      null
+    );
+  }, [inscriptos, inscriptosBaja, inscriptoFichaId]);
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
@@ -578,6 +655,155 @@ export default function AdminGeneralDashboard({
           </div>
         )}
 
+        {/* Selector de Pestañas del Panel General */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
+          <button
+            type="button"
+            onClick={() => setTabActual("NOMINA")}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              tabActual === "NOMINA"
+                ? "bg-slate-900 text-white shadow-2xs"
+                : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
+          >
+            <Users className="h-4 w-4" />
+            <span>Nómina activa ({inscriptos.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTabActual("GALERIAS")}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              tabActual === "GALERIAS"
+                ? "bg-emerald-700 text-white shadow-2xs"
+                : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
+          >
+            <Images className="h-4 w-4" />
+            <span>Galerías de comprobantes ({galerias.length})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setTabActual("BAJAS")}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              tabActual === "BAJAS"
+                ? "bg-slate-800 text-white shadow-2xs"
+                : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
+          >
+            <UserMinus className="h-4 w-4" />
+            <span>Bajas y devoluciones ({inscriptosBaja.length})</span>
+            {metricasIniciales.devolucionesPendientesCount > 0 && (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-black text-amber-900">
+                {metricasIniciales.devolucionesPendientesCount} pend.
+              </span>
+            )}
+          </button>
+        </div>
+
+        {tabActual === "GALERIAS" ? (
+          <GaleriasPrivadasSection galerias={galerias} />
+        ) : tabActual === "BAJAS" ? (
+          <section className="space-y-4">
+            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
+              <div>
+                <span className="text-[11px] font-bold uppercase text-slate-400">Dados de baja</span>
+                <p className="mt-1 text-xl font-black text-slate-900">{metricasIniciales.totalBajas}</p>
+              </div>
+              <div>
+                <span className="text-[11px] font-bold uppercase text-slate-400">Cobrado histórico</span>
+                <p className="mt-1 text-xl font-black text-slate-900">
+                  {formatPrecio(metricasIniciales.totalCobradoHistorico)}
+                </p>
+              </div>
+              <div>
+                <span className="text-[11px] font-bold uppercase text-slate-400">Devuelto</span>
+                <p className="mt-1 text-xl font-black text-rose-700">
+                  {formatPrecio(metricasIniciales.totalDevuelto)}
+                </p>
+              </div>
+              <div>
+                <span className="text-[11px] font-bold uppercase text-slate-400">Neto retenido</span>
+                <p className="mt-1 text-xl font-black text-emerald-700">
+                  {formatPrecio(metricasIniciales.totalRecaudadoNeto)}
+                </p>
+              </div>
+            </div>
+
+            {inscriptosBaja.length === 0 ? (
+              <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500">
+                No hay bajas administrativas registradas. Las bajas se gestionan exclusivamente desde
+                el panel de coordinación de cada etapa.
+              </div>
+            ) : (
+              <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs text-slate-700">
+                    <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th className="px-4 py-3">Participante</th>
+                        <th className="px-3 py-3">Campamento / Etapa</th>
+                        <th className="px-3 py-3 text-right">Cobrado histórico</th>
+                        <th className="px-3 py-3">Estado devolución</th>
+                        <th className="px-3 py-3">Registrada por</th>
+                        <th className="px-4 py-3 text-right">Ficha</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {inscriptosBaja.map((item) => (
+                        <tr key={item.id} className="hover:bg-slate-50/70">
+                          <td className="px-4 py-3">
+                            <div className="font-bold text-slate-900">
+                              {item.apellido}, {item.nombre}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-400">DNI {item.dni}</div>
+                          </td>
+                          <td className="px-3 py-3">
+                            <span className="font-semibold text-slate-800">{item.destino}</span>
+                            <div className="text-[11px] text-slate-500">{item.etapa}</div>
+                          </td>
+                          <td className="px-3 py-3 text-right font-bold text-slate-800">
+                            {formatPrecio(item.totalPagado)}
+                          </td>
+                          <td className="px-3 py-3">
+                            {!item.devolucion ? (
+                              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-500">
+                                Sin devolución
+                              </span>
+                            ) : item.devolucion.estado === "PENDIENTE" ? (
+                              <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900">
+                                Devolución pendiente ({formatPrecio(item.devolucion.monto)})
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
+                                Realizada ({formatPrecio(item.devolucion.monto)})
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-3 text-[11px] text-slate-500">
+                            {item.baja_por || "-"}
+                          </td>
+                          <td className="px-4 py-3 text-right">
+                            <button
+                              type="button"
+                              onClick={() => setInscriptoFichaId(item.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 cursor-pointer"
+                            >
+                              <Eye className="h-3.5 w-3.5 text-slate-500" />
+                              <span>Ficha</span>
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </section>
+        ) : (
+        <>
         {/* Navegación de Nivel 1: Selector de Campamento */}
         <section className="rounded-2xl border border-slate-200 bg-white p-3 sm:p-4 shadow-2xs space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
@@ -665,16 +891,24 @@ export default function AdminGeneralDashboard({
             </p>
           </div>
 
-          {/* Recaudado Aprobado */}
+          {/* Recaudado Aprobado / Neto Retenido */}
           <div className="rounded-2xl border border-emerald-200 bg-emerald-50/60 p-4 shadow-2xs">
             <div className="flex items-center justify-between text-emerald-800">
-              <span className="text-xs font-bold uppercase tracking-wider">Abonado Aprobado</span>
+              <span className="text-xs font-bold uppercase tracking-wider">
+                {metricasVista.totalDevuelto > 0 || metricasVista.totalDevolucionesPendientes > 0
+                  ? "Recaudado Neto"
+                  : "Abonado Aprobado"}
+              </span>
               <DollarSign className="h-4 w-4 text-emerald-600" />
             </div>
             <p className="mt-2 text-2xl font-black text-emerald-900 sm:text-3xl">
               {formatPrecio(metricasVista.totalRecaudado)}
             </p>
-            <p className="text-[11px] text-emerald-700 font-medium">Pagos verificados</p>
+            <p className="text-[11px] text-emerald-700 font-medium">
+              {metricasVista.totalDevuelto > 0 || metricasVista.totalDevolucionesPendientes > 0
+                ? `Hist: ${formatPrecio(metricasVista.totalCobradoHistorico)} · Dev: ${formatPrecio(metricasVista.totalDevuelto)}`
+                : "Pagos verificados"}
+            </p>
           </div>
 
           {/* Saldo Pendiente */}
@@ -833,6 +1067,37 @@ export default function AdminGeneralDashboard({
           </div>
         </section>
 
+        {/* Barra de acciones para selección múltiple (Galería privada) */}
+        {seleccionadosIds.size > 0 && (
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-300 bg-emerald-50 px-4 py-3 shadow-2xs">
+            <div className="text-xs font-bold text-emerald-950">
+              <span>
+                {seleccionadosIds.size}{" "}
+                {seleccionadosIds.size === 1
+                  ? "participante seleccionado"
+                  : "participantes seleccionados"}
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={limpiarSeleccion}
+                className="rounded-xl border border-emerald-300 bg-white px-3 py-1.5 text-xs font-bold text-emerald-900 hover:bg-emerald-100 cursor-pointer"
+              >
+                Limpiar selección
+              </button>
+              <button
+                type="button"
+                onClick={() => setMostrarModalGaleria(true)}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white shadow-xs hover:bg-emerald-800 cursor-pointer"
+              >
+                <Images className="h-3.5 w-3.5" />
+                Generar galería privada
+              </button>
+            </div>
+          </section>
+        )}
+
         {/* Tabla / Listado de Inscriptos */}
         {inscriptosFiltrados.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center text-sm text-slate-500 shadow-2xs space-y-3">
@@ -858,6 +1123,16 @@ export default function AdminGeneralDashboard({
               <table className="w-full text-left text-xs text-slate-700">
                 <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-bold uppercase tracking-wider text-slate-500">
                   <tr>
+                    <th className="w-10 px-3 py-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={todosFiltradosSeleccionados}
+                        onChange={toggleSeleccionarTodosFiltrados}
+                        aria-label="Seleccionar todos los filtrados"
+                        title="Seleccionar todos los filtrados"
+                        className="h-4 w-4 rounded border-slate-300 accent-emerald-600 cursor-pointer"
+                      />
+                    </th>
                     <th className="px-4 py-3">Inscripto</th>
                     <th className="px-3 py-3">Campamento / Etapa</th>
                     <th className="px-3 py-3 text-right">Tarifa Base</th>
@@ -873,8 +1148,20 @@ export default function AdminGeneralDashboard({
                   {inscriptosFiltrados.map((item) => (
                     <tr
                       key={item.id}
-                      className="hover:bg-slate-50/80 transition-colors"
+                      className={`hover:bg-slate-50/80 transition-colors ${
+                        seleccionadosIds.has(item.id) ? "bg-emerald-50/40" : ""
+                      }`}
                     >
+                      {/* Checkbox selección múltiple */}
+                      <td className="px-3 py-3.5 text-center">
+                        <input
+                          type="checkbox"
+                          checked={seleccionadosIds.has(item.id)}
+                          onChange={() => toggleSeleccion(item.id)}
+                          aria-label={`Seleccionar a ${item.apellido}, ${item.nombre}`}
+                          className="h-4 w-4 rounded border-slate-300 accent-emerald-600 cursor-pointer"
+                        />
+                      </td>
                       {/* Inscripto */}
                       <td className="px-4 py-3.5 font-medium">
                         <div className="font-bold text-slate-900 text-sm">
@@ -1002,7 +1289,20 @@ export default function AdminGeneralDashboard({
             </div>
           </div>
         )}
+        </>
+        )}
       </main>
+
+      {/* Modal Generar Galería Privada */}
+      {mostrarModalGaleria && (
+        <GenerarGaleriaModal
+          seleccionados={inscriptosSeleccionadosLista}
+          onClose={() => setMostrarModalGaleria(false)}
+          onExportarExcelConGaleria={async (galeriaUrl, ids) => {
+            await ejecutarDescargaExcel({ galeriaUrl, inscriptoIds: ids });
+          }}
+        />
+      )}
 
       {/* Modal Ficha Individual */}
       {inscriptoFicha && (

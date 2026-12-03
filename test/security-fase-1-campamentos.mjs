@@ -289,6 +289,30 @@ function createMockSupabaseClient() {
     from(tableName) {
       return createMockQueryBuilder(tableName);
     },
+    async rpc(name, params) {
+      if (name === "campa_aprobar_pago_campamento") {
+        if (mockDb.simulateDbErrorMessage) {
+          return { data: null, error: { message: mockDb.simulateDbErrorMessage } };
+        }
+        if (mockDb.simulateConcurrentDeleteOnUpdate) {
+          return { data: [{ ok: false, error_code: "PAGO_NOT_FOUND" }], error: null };
+        }
+        const pago = (mockDb.pagos || []).find((p) => p.id === params.p_pago_id);
+        if (!pago) return { data: [{ ok: false, error_code: "PAGO_NOT_FOUND" }], error: null };
+        const ins = (mockDb.inscriptos || []).find((i) => i.id === pago.inscripto_id);
+        if (!ins) return { data: [{ ok: false, error_code: "INSCRIPTO_NOT_FOUND" }], error: null };
+        if (ins.estado_inscripcion === "BAJA") {
+          return { data: [{ ok: false, error_code: "INSCRIPTO_BAJA" }], error: null };
+        }
+        pago.estado = "APROBADO";
+        pago.verificado_por = params.p_coordinador;
+        pago.verificado_at = new Date().toISOString();
+        pago.motivo_rechazo = null;
+        if (params.p_observaciones) pago.observaciones = params.p_observaciones;
+        return { data: [{ ok: true, error_code: null }], error: null };
+      }
+      return { data: null, error: { message: `RPC no mockeada: ${name}` } };
+    },
     storage: {
       from() {
         return {

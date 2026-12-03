@@ -2,8 +2,12 @@
 
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { headers } from "next/headers";
-import { isIP } from "node:net";
 import { createCampamentoClient } from "@/lib/supabase/campamento";
+import {
+  resolveTrustedClientIpFromHeaders,
+  type TrustedClientIpResolution,
+  type TrustedIpResolutionReason,
+} from "@/lib/campamento/trusted-ip";
 
 // ─── Constantes de Seguridad, Tokens, Rate Limiting e Idempotencia ──────────
 
@@ -557,153 +561,10 @@ function verifyFamiliaUploadAuthToken(
 
 // ─── Obtención, Canonicalización IPv6 y Validación de IP Confiable ──────────
 
-type TrustedIpResolutionReason =
-  | "TRUSTED_VERCEL_FORWARDED"
-  | "TRUSTED_VERCEL_REAL_IP"
-  | "MALFORMED_VERCEL_FORWARDED"
-  | "HEADER_CONTRADICTION"
-  | "UNTRUSTED_CLIENT_HEADERS_ONLY"
-  | "UNVERIFIED_REAL_IP"
-  | "NO_IP_HEADERS"
-  | "HEADERS_UNAVAILABLE";
-
-interface TrustedClientIpResolution {
-  ip: string | null;
-  reason: TrustedIpResolutionReason;
-}
-
-/**
- * Normaliza y canonicaliza una dirección IPv4 o IPv6 individual:
- * - Rechaza listas multi-hop (comas) e índices de zona IPv6 (`%`).
- * - Extrae el host si viene con puerto (`[2001:db8::1]:443` o `203.0.113.10:54321`).
- * - Unifica IPv4 mapeada en IPv6 (`::ffff:198.51.100.25` y `::ffff:c633:6419` -> `198.51.100.25`).
- * - Canonicaliza IPv6 conforme a RFC 5952 (`2001:0DB8:0000:0000:0000:0000:0000:0001` -> `2001:db8::1`),
- *   garantizando equivalencia textual exacta al comparar encabezados y derivar hashes HMAC.
- */
-function normalizeAndValidateSingleIp(rawCandidate: string | null | undefined): string | null {
-  if (typeof rawCandidate !== "string") return null;
-  let candidate = rawCandidate.trim();
-  if (!candidate || candidate.length > 100 || candidate.includes(",") || candidate.includes("%")) {
-    return null;
-  }
-
-  if (candidate.startsWith("[")) {
-    const closeIdx = candidate.indexOf("]");
-    if (closeIdx <= 1) return null;
-    const rest = candidate.slice(closeIdx + 1);
-    if (rest !== "" && !/^:[0-9]{1,5}$/.test(rest)) return null;
-    candidate = candidate.slice(1, closeIdx);
-  } else if (candidate.includes(".") && candidate.includes(":")) {
-    const colonCount = (candidate.match(/:/g) || []).length;
-    if (colonCount === 1) {
-      const [hostPart, portPart] = candidate.split(":");
-      if (!hostPart || !portPart || !/^[0-9]{1,5}$/.test(portPart)) return null;
-      candidate = hostPart;
-    }
-  }
-
-  if (candidate.toLowerCase().startsWith("::ffff:")) {
-    const possibleIpv4 = candidate.slice(7);
-    if (isIP(possibleIpv4) === 4) {
-      try {
-        const canonicalMappedV4 = new URL(`http://${possibleIpv4}/`).hostname;
-        return isIP(canonicalMappedV4) === 4 ? canonicalMappedV4 : null;
-      } catch {
-        return null;
-      }
-    }
-  }
-
-  const version = isIP(candidate);
-  if (version === 4) {
-    try {
-      const canonicalV4 = new URL(`http://${candidate}/`).hostname;
-      return isIP(canonicalV4) === 4 ? canonicalV4 : null;
-    } catch {
-      return null;
-    }
-  }
-
-  if (version === 6) {
-    try {
-      const host = new URL(`http://[${candidate}]/`).hostname;
-      if (!host.startsWith("[") || !host.endsWith("]")) return null;
-      const canonicalV6 = host.slice(1, -1).toLowerCase();
-      const v4MappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonicalV6);
-      if (v4MappedHexMatch) {
-        const hi = parseInt(v4MappedHexMatch[1], 16);
-        const lo = parseInt(v4MappedHexMatch[2], 16);
-        return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-      }
-      return isIP(canonicalV6) === 6 ? canonicalV6 : null;
-    } catch {
-      return null;
-    }
-  }
-
-  return null;
-}
-
-/**
- * Resuelve la IP del cliente aplicando el modelo de confianza de Vercel Edge Network:
- * - Nunca confía en encabezados inyectables por el cliente (`x-forwarded-for`, `x-client-ip`,
- *   `cf-connecting-ip`, `true-client-ip`).
- * - Compara `x-vercel-forwarded-for` y `x-real-ip` luego de canonicalizar IPv4/IPv6 (RFC 5952),
- *   evitando falsos negativos por diferencias de representación textual en IPv6.
- * - Ante ausencia o anomalía de IP confiable, devuelve explícitamente el motivo (`reason`) para
- *   registro de auditoría sin PII y aplicación de política endurecida por sujeto sin bucket global.
- */
 async function resolveTrustedClientIp(): Promise<TrustedClientIpResolution> {
   try {
     const hdrs = await headers();
-
-    const rawVercelForwarded = hdrs.get("x-vercel-forwarded-for");
-    const rawRealIp = hdrs.get("x-real-ip");
-
-    if (rawVercelForwarded !== null && rawVercelForwarded.trim() !== "") {
-      const validVercelIp = normalizeAndValidateSingleIp(rawVercelForwarded);
-      if (!validVercelIp) {
-        return { ip: null, reason: "MALFORMED_VERCEL_FORWARDED" };
-      }
-
-      if (rawRealIp !== null && rawRealIp.trim() !== "") {
-        const validRealIp = normalizeAndValidateSingleIp(rawRealIp);
-        if (!validRealIp || validRealIp !== validVercelIp) {
-          return { ip: null, reason: "HEADER_CONTRADICTION" };
-        }
-      }
-
-      return { ip: validVercelIp, reason: "TRUSTED_VERCEL_FORWARDED" };
-    }
-
-    const isVerifiedVercelEdge =
-      process.env.VERCEL === "1" &&
-      typeof hdrs.get("x-vercel-id") === "string" &&
-      hdrs.get("x-vercel-id")!.trim().length > 0;
-
-    if (rawRealIp !== null && rawRealIp.trim() !== "") {
-      if (isVerifiedVercelEdge) {
-        const validRealIp = normalizeAndValidateSingleIp(rawRealIp);
-        if (validRealIp) {
-          return { ip: validRealIp, reason: "TRUSTED_VERCEL_REAL_IP" };
-        }
-        return { ip: null, reason: "MALFORMED_VERCEL_FORWARDED" };
-      }
-      return { ip: null, reason: "UNVERIFIED_REAL_IP" };
-    }
-
-    const hasUntrustedClientHeaders = Boolean(
-      hdrs.get("x-forwarded-for") ||
-        hdrs.get("x-client-ip") ||
-        hdrs.get("cf-connecting-ip") ||
-        hdrs.get("true-client-ip"),
-    );
-
-    if (hasUntrustedClientHeaders) {
-      return { ip: null, reason: "UNTRUSTED_CLIENT_HEADERS_ONLY" };
-    }
-
-    return { ip: null, reason: "NO_IP_HEADERS" };
+    return resolveTrustedClientIpFromHeaders(hdrs);
   } catch {
     return { ip: null, reason: "HEADERS_UNAVAILABLE" };
   }
@@ -1835,7 +1696,7 @@ async function resolverParticipantesEnPadron(
 ): Promise<{ ok: true; dniToUuidMap: Map<string, string> } | { ok: false; error: string }> {
   const { data: inscriptosEnDb, error: lookupError } = await supabase
     .from("inscriptos")
-    .select("id, dni")
+    .select("id, dni, estado_inscripcion")
     .in("dni", dnisSolicitados);
 
   if (lookupError || !Array.isArray(inscriptosEnDb)) {
@@ -1848,6 +1709,12 @@ async function resolverParticipantesEnPadron(
 
   const dniToUuidMap = new Map<string, string>();
   for (const row of inscriptosEnDb) {
+    if (row?.estado_inscripcion === "BAJA") {
+      return {
+        ok: false,
+        error: "Uno o más participantes seleccionados fueron dados de baja y no admiten nuevos pagos.",
+      };
+    }
     const rowDni = normalizarDniEstricto(row?.dni);
     if (rowDni && typeof row?.id === "string" && row.id.trim().length > 0) {
       dniToUuidMap.set(rowDni, row.id.trim());
@@ -2024,7 +1891,7 @@ export async function buscarInscriptoPorDni(
   // 3. Selección explícita de columnas necesarias (NUNCA select("*"))
   const { data: inscripto, error: insError } = await supabase
     .from("inscriptos")
-    .select("id, dni, nombre, apellido, etapa, destino, tarifa")
+    .select("id, dni, nombre, apellido, etapa, destino, tarifa, estado_inscripcion")
     .eq("dni", dni)
     .maybeSingle();
 
@@ -2037,6 +1904,13 @@ export async function buscarInscriptoPorDni(
     return {
       ok: false,
       error: "No encontramos ninguna inscripción con este DNI. Verificá el número o completá la inscripción primero.",
+    };
+  }
+
+  if (inscripto.estado_inscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "Esta inscripción fue dada de baja. Ante cualquier consulta, comunicate con la coordinación de la etapa.",
     };
   }
 
