@@ -5,8 +5,6 @@ import {
   CreditCard,
   Utensils,
   HeartHandshake,
-  FileText,
-  ExternalLink,
   Phone,
   Clock,
   CheckCircle,
@@ -15,6 +13,7 @@ import {
 } from "lucide-react";
 import type { InscriptoAdminGeneral } from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
+import VerComprobanteButton from "@/components/campamento/VerComprobanteButton";
 
 interface FichaInscriptoModalProps {
   inscripto: InscriptoAdminGeneral | null;
@@ -324,16 +323,14 @@ export default function FichaInscriptoModal({
                       {/* Enlace al comprobante */}
                       {p.comprobante_url && (
                         <div className="pt-1">
-                          <a
-                            href={p.comprobante_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
+                          <VerComprobanteButton
+                            pagoId={p.id}
+                            rol="admin-general"
+                            label="Ver comprobante adjunto"
                             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 hover:border-emerald-300 transition-colors"
-                          >
-                            <FileText className="h-3.5 w-3.5 text-emerald-600" />
-                            <span>Ver comprobante adjunto</span>
-                            <ExternalLink className="h-3 w-3 text-slate-400" />
-                          </a>
+                            fileIconClassName="h-3.5 w-3.5 text-emerald-600"
+                            externalIconClassName="h-3 w-3 text-slate-400"
+                          />
                         </div>
                       )}
 

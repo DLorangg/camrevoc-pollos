@@ -52,6 +52,7 @@ src/app/
     ├── admin/
     │   ├── page.tsx             # Panel de cómputo y resultados (/buzos/admin)
     │   └── login/page.tsx       # Acceso administrativo con contraseña (/buzos/admin/login)
+    ├── inscripcion/page.tsx     # Inscripción exclusiva de animadores, con código de acceso (/buzos/inscripcion)
     └── actions/                 # Server Actions exclusivas de Buzos
 
 └── convivencia/                 # MÓDULO 4: Convivencia Familiar 2026
@@ -109,6 +110,7 @@ Next.js 16 incorpora `proxy.ts` como evolución oficial para el control perimetr
 - Cada módulo gestiona sus propias sesiones y cookies:
   - Pollos: `admin_session` (string fijo) y `admin_operator` (nombre del operador).
   - Campamentos: `campa_etapa_session` (JSON con etapa y nombre de coordinador).
+  - Buzos (inscripción de animadores): `buzos_animador_session` (HMAC derivado de `BUZOS_ANIMADORES_PASSWORD`).
 
 ---
 

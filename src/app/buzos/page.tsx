@@ -38,6 +38,15 @@ export default async function BuzosPage() {
           </Link>
 
           <Link
+            href="/buzos/inscripcion"
+            className="flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-purple-700 transition-colors"
+            title="Inscripción exclusiva para animadores"
+          >
+            <Shirt className="h-3.5 w-3.5" />
+            <span>Inscripción (animadores)</span>
+          </Link>
+
+          <Link
             href="/buzos/admin"
             className="flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-purple-700 transition-colors"
             title="Acceso exclusivo administración"

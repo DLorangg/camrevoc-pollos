@@ -20,16 +20,82 @@ import BankCardCampamento from "@/components/campamento/BankCardCampamento";
 import { formatPrecio } from "@/config/campamento";
 import {
   buscarInscriptoPorDni,
-  subirPagoFamilia,
+  prepararSubidaPagoFamilia,
+  renovarSubidaPagoFamilia,
+  confirmarSubidaPagoFamilia,
+  cancelarSubidaPagoFamilia,
   type BuscarInscriptoPagoResult,
 } from "@/app/campamento/actions/familia-pagos";
 
 type InscriptoEncontrado = NonNullable<BuscarInscriptoPagoResult["inscripto"]>;
+type FaseEnvio = "idle" | "preparando" | "subiendo" | "confirmando";
+
+const MAX_PARTICIPANTES_POR_PAGO = 6;
+const MAX_HERMANOS_ADICIONALES = MAX_PARTICIPANTES_POR_PAGO - 1; // 5 hermanos + 1 principal = 6
+const MAX_MONTO_PARTICIPANTE = 5_000_000;
+const MIN_COMPROBANTE_BYTES = 12;
+const MAX_COMPROBANTE_BYTES = 10 * 1024 * 1024; // 10 MB
+const UPLOAD_HEARTBEAT_INTERVAL_MS = 2 * 60 * 1000; // 2 minutos
+
+const EXTENSIONES_PERMITIDAS = new Set([".jpg", ".jpeg", ".png", ".webp", ".pdf"]);
+const ACCEPT_COMPROBANTE =
+  ".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf";
 
 export interface HermanoItem {
-  id: string;
+  dni: string;
   inscripto: InscriptoEncontrado;
   monto: string;
+}
+
+function formatTamanoArchivo(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function validarArchivoCliente(file: File): string | null {
+  if (!Number.isFinite(file.size) || file.size <= 0) {
+    return "El archivo seleccionado está vacío. Elegí una imagen (JPG, PNG, WEBP) o un PDF válido.";
+  }
+  if (file.size < MIN_COMPROBANTE_BYTES) {
+    return "El archivo seleccionado no es válido o está dañado.";
+  }
+  if (file.size > MAX_COMPROBANTE_BYTES) {
+    return `El archivo pesa ${formatTamanoArchivo(file.size)} y supera el máximo permitido de 10 MB.`;
+  }
+
+  const lowerName = file.name.trim().toLowerCase();
+  const dotIdx = lowerName.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? lowerName.slice(dotIdx) : "";
+  if (!EXTENSIONES_PERMITIDAS.has(ext)) {
+    return "Formato de archivo no admitido. Seleccioná una imagen JPG, PNG o WEBP, o un documento PDF.";
+  }
+
+  return null;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = "";
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+async function calcularHuellaYCabeceraArchivo(
+  file: File,
+): Promise<{ sha256: string; cabeceraHex: string }> {
+  if (!globalThis.crypto?.subtle) {
+    throw new Error("SUBTLE_CRYPTO_UNAVAILABLE");
+  }
+  const ab = await file.arrayBuffer();
+  const view = new Uint8Array(ab);
+  const headerSlice = view.subarray(0, Math.min(16, view.byteLength));
+  const digestBuffer = await globalThis.crypto.subtle.digest("SHA-256", ab);
+  return {
+    sha256: bytesToHex(new Uint8Array(digestBuffer)),
+    cabeceraHex: bytesToHex(headerSlice),
+  };
 }
 
 export default function FamiliaPagosForm() {
@@ -41,7 +107,7 @@ export default function FamiliaPagosForm() {
   const [confirmadoPrincipal, setConfirmadoPrincipal] = useState(false);
   const [montoPrincipal, setMontoPrincipal] = useState<string>("");
 
-  // Estado de Paso 2 (Hermanos dinámicos: 1, 2, 3 o más)
+  // Estado de Paso 2 (Hermanos dinámicos: hasta 5 hermanos adicionales = 6 participantes totales)
   const [hermanos, setHermanos] = useState<HermanoItem[]>([]);
   const [mostrarBuscarHermano, setMostrarBuscarHermano] = useState(false);
   const [dniHermano, setDniHermano] = useState("");
@@ -51,48 +117,72 @@ export default function FamiliaPagosForm() {
 
   // Paso 4: Comprobante y datos de contacto
   const [comprobante, setComprobante] = useState<File | null>(null);
+  const [errorArchivo, setErrorArchivo] = useState<string | null>(null);
   const [esEfectivo, setEsEfectivo] = useState(false);
   const [recibidoPor, setRecibidoPor] = useState("");
   const [telefono, setTelefono] = useState("");
   const [observaciones, setObservaciones] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Envío final y UI
+  // Envío final, fases y bloqueo sincrónico anti-doble clic
   const [isSubmitting, startSubmit] = useTransition();
+  const [faseEnvio, setFaseEnvio] = useState<FaseEnvio>("idle");
   const [errorEnvio, setErrorEnvio] = useState<string | null>(null);
   const [exito, setExito] = useState(false);
+  const submittingLockRef = useRef(false);
+  const pendingUploadRetryRef = useRef<{ fingerprint: string; uploadAuthToken: string } | null>(null);
+
+  const enviandoActivo = isSubmitting || faseEnvio !== "idle";
+  const limiteParticipantesAlcanzado = hermanos.length >= MAX_HERMANOS_ADICIONALES;
 
   // ─── Buscar Principal ────────────────────────────────────────────────────────
   const handleBuscarPrincipal = (e: React.FormEvent) => {
     e.preventDefault();
+    if (buscandoPrincipal || enviandoActivo) return;
     setErrorPrincipal(null);
     setInscriptoPrincipal(null);
     setConfirmadoPrincipal(false);
 
     startBuscarPrincipal(async () => {
-      const res = await buscarInscriptoPorDni(dniPrincipal);
-      if (res.ok && res.inscripto) {
-        setInscriptoPrincipal(res.inscripto);
-        setMontoPrincipal(res.inscripto.saldoPendiente > 0 ? String(res.inscripto.saldoPendiente) : "");
-      } else {
+      try {
+        const res = await buscarInscriptoPorDni(dniPrincipal);
+        if (res.ok && res.inscripto) {
+          setInscriptoPrincipal(res.inscripto);
+          setMontoPrincipal(
+            res.inscripto.saldoPendiente > 0 ? String(Math.trunc(res.inscripto.saldoPendiente)) : "",
+          );
+        } else {
+          setErrorPrincipal(
+            res.error ||
+              "No encontramos ninguna inscripción con este DNI. Verificá el número o completá la inscripción primero.",
+          );
+        }
+      } catch {
         setErrorPrincipal(
-          res.error ||
-            "No encontramos ninguna inscripción con este DNI. Verificá el número o completá la inscripción primero."
+          "Ocurrió un problema de conexión al consultar el DNI. Verificá tu internet e intentá nuevamente.",
         );
       }
     });
   };
 
-  // ─── Buscar y Gestionar Hermanos (Soporte dinámico 1, 2, 3+ hermanos) ────────
+  // ─── Buscar y Gestionar Hermanos (hasta 6 participantes totales) ─────────────
   const handleBuscarHermano = (e: React.FormEvent) => {
     e.preventDefault();
+    if (buscandoHermano || enviandoActivo) return;
     setErrorHermano(null);
     setHermanoEncontrado(null);
+
+    if (limiteParticipantesAlcanzado) {
+      setErrorHermano(
+        `No se pueden incluir más de ${MAX_PARTICIPANTES_POR_PAGO} participantes en un mismo envío.`,
+      );
+      return;
+    }
 
     const cleanDni = dniHermano.trim();
     if (!cleanDni) return;
 
-    if (cleanDni === dniPrincipal.trim()) {
+    if (cleanDni === inscriptoPrincipal?.dni || cleanDni === dniPrincipal.trim()) {
       setErrorHermano("El DNI ingresado corresponde al participante principal ya seleccionado.");
       return;
     }
@@ -103,25 +193,39 @@ export default function FamiliaPagosForm() {
     }
 
     startBuscarHermano(async () => {
-      const res = await buscarInscriptoPorDni(cleanDni);
-      if (res.ok && res.inscripto) {
-        setHermanoEncontrado(res.inscripto);
-      } else {
+      try {
+        const res = await buscarInscriptoPorDni(cleanDni);
+        if (res.ok && res.inscripto) {
+          setHermanoEncontrado(res.inscripto);
+        } else {
+          setErrorHermano(
+            res.error ||
+              "No encontramos ninguna inscripción con este DNI. Verificá el número o completá la inscripción primero.",
+          );
+        }
+      } catch {
         setErrorHermano(
-          res.error ||
-            "No encontramos ninguna inscripción con este DNI. Verificá el número o completá la inscripción primero."
+          "Ocurrió un problema de conexión al buscar el DNI del hermano/a. Intentá nuevamente.",
         );
       }
     });
   };
 
   const handleAgregarHermano = (ins: InscriptoEncontrado) => {
+    if (hermanos.length >= MAX_HERMANOS_ADICIONALES) {
+      setMostrarBuscarHermano(false);
+      setHermanoEncontrado(null);
+      return;
+    }
+    if (ins.dni === inscriptoPrincipal?.dni || hermanos.some((h) => h.dni === ins.dni)) {
+      return;
+    }
     setHermanos((prev) => [
       ...prev,
       {
-        id: ins.id,
+        dni: ins.dni,
         inscripto: ins,
-        monto: ins.saldoPendiente > 0 ? String(ins.saldoPendiente) : "",
+        monto: ins.saldoPendiente > 0 ? String(Math.trunc(ins.saldoPendiente)) : "",
       },
     ]);
     setHermanoEncontrado(null);
@@ -130,20 +234,45 @@ export default function FamiliaPagosForm() {
     setErrorHermano(null);
   };
 
-  const handleQuitarHermano = (id: string) => {
-    setHermanos((prev) => prev.filter((h) => h.id !== id));
+  const handleQuitarHermano = (dni: string) => {
+    if (enviandoActivo) return;
+    setHermanos((prev) => prev.filter((h) => h.dni !== dni));
   };
 
-  const handleActualizarMontoHermano = (id: string, monto: string) => {
-    setHermanos((prev) =>
-      prev.map((h) => (h.id === id ? { ...h, monto } : h))
-    );
+  const handleActualizarMontoHermano = (dni: string, monto: string) => {
+    setHermanos((prev) => prev.map((h) => (h.dni === dni ? { ...h, monto } : h)));
+  };
+
+  const handleSeleccionarArchivo = (e: React.ChangeEvent<HTMLInputElement>) => {
+    setErrorArchivo(null);
+    setErrorEnvio(null);
+    const file = e.target.files?.[0] ?? null;
+    if (!file) {
+      setComprobante(null);
+      return;
+    }
+
+    const validationError = validarArchivoCliente(file);
+    if (validationError) {
+      setComprobante(null);
+      setErrorArchivo(validationError);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      return;
+    }
+
+    setComprobante(file);
   };
 
   // Total transferido calculado (Principal + todos los Hermanos)
-  const montoPrinNum = Number(montoPrincipal) || 0;
-  const montoHermanosTotal = hermanos.reduce((acc, h) => acc + (Number(h.monto) || 0), 0);
-  const montoTotalTransferido = montoPrinNum + montoHermanosTotal;
+  const montoPrinNum = Number(montoPrincipal);
+  const montoPrinValido = Number.isFinite(montoPrinNum) ? montoPrinNum : 0;
+  const montoHermanosTotal = hermanos.reduce((acc, h) => {
+    const n = Number(h.monto);
+    return acc + (Number.isFinite(n) ? n : 0);
+  }, 0);
+  const montoTotalTransferido = montoPrinValido + montoHermanosTotal;
 
   // ─── Renderizado de Avisos de Pagos Pendientes y Rechazados ──────────────────
   const renderAvisosParticipante = (ins: InscriptoEncontrado) => {
@@ -154,7 +283,6 @@ export default function FamiliaPagosForm() {
 
     return (
       <div className="space-y-2.5">
-        {/* Aviso de Comprobante en Revisión */}
         {tienePendientes && (
           <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-xs text-amber-950 shadow-2xs">
             <Clock className="h-4 w-4 shrink-0 text-amber-600 mt-0.5" />
@@ -210,7 +338,6 @@ export default function FamiliaPagosForm() {
           </div>
         )}
 
-        {/* Alerta de Comprobante Rechazado */}
         {ins.pagoRechazado && (
           <div className="flex items-start gap-2.5 rounded-xl border border-rose-300 bg-rose-50 p-3.5 text-xs text-rose-950 shadow-2xs">
             <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
@@ -231,9 +358,12 @@ export default function FamiliaPagosForm() {
     );
   };
 
-  // ─── Envío Final ─────────────────────────────────────────────────────────────
+  // ─── Envío Final (Subida Directa Autorizada hasta 10 MB) ────────────────────
   const handleSubmitFinal = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingLockRef.current || enviandoActivo) {
+      return;
+    }
     setErrorEnvio(null);
 
     if (!inscriptoPrincipal || !confirmadoPrincipal) {
@@ -241,15 +371,38 @@ export default function FamiliaPagosForm() {
       return;
     }
 
-    if (montoPrinNum <= 0) {
-      setErrorEnvio(`El monto correspondiente a ${inscriptoPrincipal.nombre} debe ser mayor a 0.`);
+    if (1 + hermanos.length > MAX_PARTICIPANTES_POR_PAGO) {
+      setErrorEnvio(
+        `No se pueden incluir más de ${MAX_PARTICIPANTES_POR_PAGO} participantes en un mismo envío.`,
+      );
+      return;
+    }
+
+    if (
+      montoPrincipal.trim() === "" ||
+      !Number.isFinite(montoPrinNum) ||
+      !Number.isInteger(montoPrinNum) ||
+      montoPrinNum <= 0 ||
+      montoPrinNum > MAX_MONTO_PARTICIPANTE
+    ) {
+      setErrorEnvio(
+        `El monto correspondiente a ${inscriptoPrincipal.nombre} debe ser un número entero positivo válido (sin centavos).`,
+      );
       return;
     }
 
     for (const h of hermanos) {
-      const mNum = Number(h.monto) || 0;
-      if (mNum <= 0) {
-        setErrorEnvio(`El monto asignado a su hermano/a ${h.inscripto.nombre} debe ser mayor a 0.`);
+      const mNum = Number(h.monto);
+      if (
+        h.monto.trim() === "" ||
+        !Number.isFinite(mNum) ||
+        !Number.isInteger(mNum) ||
+        mNum <= 0 ||
+        mNum > MAX_MONTO_PARTICIPANTE
+      ) {
+        setErrorEnvio(
+          `El monto asignado a su hermano/a ${h.inscripto.nombre} debe ser un número entero positivo válido (sin centavos).`,
+        );
         return;
       }
     }
@@ -268,25 +421,185 @@ export default function FamiliaPagosForm() {
       return;
     }
 
+    const clientFileErr = validarArchivoCliente(comprobante);
+    if (clientFileErr) {
+      setErrorArchivo(clientFileErr);
+      setErrorEnvio(clientFileErr);
+      return;
+    }
+
+    submittingLockRef.current = true;
+    setFaseEnvio("preparando");
+
     startSubmit(async () => {
-      const items = [
-        { inscriptoId: inscriptoPrincipal.id, monto: montoPrinNum },
-        ...hermanos.map((h) => ({ inscriptoId: h.id, monto: Number(h.monto) })),
-      ];
+      let currentUploadAuthToken: string | null = null;
+      let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-      const formData = new FormData();
-      formData.set("items", JSON.stringify(items));
-      formData.set("comprobante", comprobante);
-      formData.set("telefono", telefono);
-      formData.set("observaciones", observaciones);
-      formData.set("esEfectivo", String(esEfectivo));
-      formData.set("recibidoPor", esEfectivo ? recibidoPor.trim() : "");
+      try {
+        const items = [
+          {
+            dni: inscriptoPrincipal.dni,
+            pagoToken: inscriptoPrincipal.pagoToken,
+            monto: montoPrinNum,
+          },
+          ...hermanos.map((h) => ({
+            dni: h.inscripto.dni,
+            pagoToken: h.inscripto.pagoToken,
+            monto: Number(h.monto),
+          })),
+        ];
 
-      const res = await subirPagoFamilia(formData);
-      if (res.ok) {
-        setExito(true);
-      } else {
-        setErrorEnvio(res.error || "Ocurrió un error al enviar el comprobante. Intentá nuevamente.");
+        let fileMeta: { sha256: string; cabeceraHex: string };
+        try {
+          fileMeta = await calcularHuellaYCabeceraArchivo(comprobante);
+        } catch {
+          setErrorEnvio(
+            "No se pudo leer el archivo seleccionado en tu navegador. Volvé a elegir el comprobante e intentá de nuevo.",
+          );
+          return;
+        }
+
+        const attemptFingerprint = JSON.stringify({
+          items: items.map((it) => `${it.dni}:${it.monto}`),
+          esEfectivo,
+          recibidoPor: esEfectivo ? recibidoPor.trim().toLowerCase() : "",
+          sha256: fileMeta.sha256,
+        });
+
+        const previousTokenForSameAttempt =
+          pendingUploadRetryRef.current?.fingerprint === attemptFingerprint
+            ? pendingUploadRetryRef.current.uploadAuthToken
+            : null;
+
+        // Paso A: Autorizar subida y reclamar idempotencia en el servidor
+        const prepRes = await prepararSubidaPagoFamilia({
+          items,
+          esEfectivo,
+          recibidoPor: esEfectivo ? recibidoPor.trim() : null,
+          telefono,
+          observaciones,
+          archivo: {
+            nombre: comprobante.name,
+            tamanoBytes: comprobante.size,
+            tipoDeclarado: comprobante.type || null,
+            sha256: fileMeta.sha256,
+            cabeceraHex: fileMeta.cabeceraHex,
+          },
+          previousUploadAuthToken: previousTokenForSameAttempt,
+        });
+
+        if (prepRes.ok && prepRes.yaRegistrado) {
+          pendingUploadRetryRef.current = null;
+          setExito(true);
+          return;
+        }
+
+        if (
+          !prepRes.ok ||
+          !prepRes.signedUploadUrl ||
+          !prepRes.uploadAuthToken ||
+          !prepRes.contentType ||
+          !prepRes.extension
+        ) {
+          setErrorEnvio(
+            prepRes.error || "No se pudo autorizar el envío del comprobante. Intentá nuevamente.",
+          );
+          return;
+        }
+
+        currentUploadAuthToken = prepRes.uploadAuthToken;
+        pendingUploadRetryRef.current = {
+          fingerprint: attemptFingerprint,
+          uploadAuthToken: currentUploadAuthToken,
+        };
+
+        // Paso B: Subida directa del navegador a Supabase Storage usando la URL firmada de un solo uso
+        setFaseEnvio("subiendo");
+
+        heartbeatTimer = setInterval(async () => {
+          if (!currentUploadAuthToken) return;
+          try {
+            const renewRes = await renovarSubidaPagoFamilia(currentUploadAuthToken);
+            if (renewRes.ok && renewRes.uploadAuthToken) {
+              currentUploadAuthToken = renewRes.uploadAuthToken;
+              pendingUploadRetryRef.current = {
+                fingerprint: attemptFingerprint,
+                uploadAuthToken: currentUploadAuthToken,
+              };
+            }
+          } catch {
+            // Si la renovación puntual falla por fluctuación de red, el lease inicial es de 10 minutos
+          }
+        }, UPLOAD_HEARTBEAT_INTERVAL_MS);
+
+        const normalizedBlob = new File(
+          [comprobante],
+          `comprobante.${prepRes.extension}`,
+          { type: prepRes.contentType },
+        );
+        const uploadBody = new FormData();
+        uploadBody.append("cacheControl", "3600");
+        uploadBody.append("", normalizedBlob);
+
+        let uploadHttpOk = false;
+        try {
+          const uploadResp = await fetch(prepRes.signedUploadUrl, {
+            method: "PUT",
+            headers: {
+              "x-upsert": "false",
+            },
+            body: uploadBody,
+          });
+          uploadHttpOk = uploadResp.ok;
+        } catch {
+          uploadHttpOk = false;
+        } finally {
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
+        }
+
+        if (!uploadHttpOk) {
+          // Intentar liberar de forma segura la reserva para permitir reintento inmediato
+          try {
+            const cancelRes = await cancelarSubidaPagoFamilia(currentUploadAuthToken);
+            if (cancelRes.ok) {
+              pendingUploadRetryRef.current = null;
+            }
+          } catch {
+            // Si el dispositivo sigue sin red, `pendingUploadRetryRef` permite recuperar al reconectar
+          }
+          setErrorEnvio(
+            "No se pudo completar la subida del archivo por un problema de conexión. Tu pago aún no fue registrado; verificá tu señal y volvé a presionar enviar.",
+          );
+          return;
+        }
+
+        // Paso C: Verificación criptográfica del archivo en servidor y registro transaccional
+        setFaseEnvio("confirmando");
+        const confirmRes = await confirmarSubidaPagoFamilia(currentUploadAuthToken);
+
+        if (confirmRes.ok) {
+          pendingUploadRetryRef.current = null;
+          setExito(true);
+        } else {
+          pendingUploadRetryRef.current = null;
+          setErrorEnvio(
+            confirmRes.error ||
+              "Ocurrió un error al confirmar el comprobante. Verificá tu estado de cuenta antes de reintentar.",
+          );
+        }
+      } catch {
+        setErrorEnvio(
+          "Se interrumpió la conexión durante el envío. Por favor aguardá unos instantes y verificá el estado de cuenta del DNI antes de volver a enviar.",
+        );
+      } finally {
+        if (heartbeatTimer) {
+          clearInterval(heartbeatTimer);
+        }
+        setFaseEnvio("idle");
+        submittingLockRef.current = false;
       }
     });
   };
@@ -305,11 +618,10 @@ export default function FamiliaPagosForm() {
               ¡Comprobante enviado correctamente! 📄
             </h2>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              Tu pago quedó registrado como pendiente de verificación. El equipo de coordinación de tu etapa revisará la transferencia y actualizará tu saldo a la brevedad.
+              Tu pago quedó registrado como pendiente de verificación. El equipo de coordinación de tu etapa revisará el comprobante y actualizará tu saldo a la brevedad.
             </p>
           </div>
 
-          {/* Resumen de participantes incluidos */}
           <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 text-left space-y-3">
             <span className="text-[11px] uppercase tracking-wider font-bold text-slate-400 block">
               Detalle del comprobante
@@ -318,10 +630,10 @@ export default function FamiliaPagosForm() {
               <span className="text-slate-600">
                 {inscriptoPrincipal?.apellido}, {inscriptoPrincipal?.nombre} ({inscriptoPrincipal?.etapa})
               </span>
-              <span className="font-bold text-emerald-700">{formatPrecio(montoPrinNum)}</span>
+              <span className="font-bold text-emerald-700">{formatPrecio(montoPrinValido)}</span>
             </div>
             {hermanos.map((h) => (
-              <div key={h.id} className="flex justify-between text-sm">
+              <div key={h.dni} className="flex justify-between text-sm">
                 <span className="text-slate-600">
                   {h.inscripto.apellido}, {h.inscripto.nombre} ({h.inscripto.etapa})
                 </span>
@@ -380,14 +692,14 @@ export default function FamiliaPagosForm() {
                   placeholder="DNI (sin puntos ni espacios)"
                   value={dniPrincipal}
                   onChange={(e) => setDniPrincipal(e.target.value.replace(/\D/g, ""))}
-                  disabled={buscandoPrincipal}
+                  disabled={buscandoPrincipal || enviandoActivo}
                   maxLength={9}
                   className="w-full rounded-xl border border-slate-300 bg-white py-2.5 px-3.5 text-sm font-mono text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
                 />
               </div>
               <button
                 type="submit"
-                disabled={buscandoPrincipal || !dniPrincipal.trim()}
+                disabled={buscandoPrincipal || enviandoActivo || !dniPrincipal.trim()}
                 className="flex items-center justify-center gap-2 rounded-xl bg-[#009B4D] px-5 py-2.5 text-xs font-bold text-white shadow-xs hover:bg-[#007a3d] transition-all disabled:opacity-50 cursor-pointer"
               >
                 {buscandoPrincipal ? (
@@ -419,7 +731,6 @@ export default function FamiliaPagosForm() {
               </div>
             )}
 
-            {/* Tarjeta de confirmación encontrada */}
             {inscriptoPrincipal && (
               <div className="rounded-2xl border border-emerald-300 bg-emerald-50/70 p-4.5 space-y-3 animate-in fade-in duration-200">
                 <div className="flex items-start justify-between">
@@ -440,10 +751,8 @@ export default function FamiliaPagosForm() {
                   </span>
                 </div>
 
-                {/* Avisos de comprobantes pendientes y rechazados */}
                 {renderAvisosParticipante(inscriptoPrincipal)}
 
-                {/* Resumen de saldo */}
                 <div className="grid grid-cols-3 gap-2 rounded-xl bg-white p-3 text-center border border-emerald-200 shadow-2xs">
                   <div>
                     <span className="block text-[10px] text-slate-400 uppercase font-semibold">Tarifa</span>
@@ -484,7 +793,6 @@ export default function FamiliaPagosForm() {
             )}
           </form>
         ) : (
-          /* Participante 1 confirmado (modo resumen con botón de cambiar) */
           <div className="space-y-3">
             <div className="flex items-center justify-between rounded-2xl border border-emerald-300 bg-emerald-50/60 p-4">
               <div className="flex items-center gap-3">
@@ -505,10 +813,11 @@ export default function FamiliaPagosForm() {
               </div>
               <button
                 type="button"
+                disabled={enviandoActivo}
                 onClick={() => {
                   setConfirmadoPrincipal(false);
                 }}
-                className="text-xs font-semibold text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                className="text-xs font-semibold text-slate-500 hover:text-slate-800 underline disabled:opacity-40 cursor-pointer"
               >
                 Cambiar
               </button>
@@ -519,10 +828,10 @@ export default function FamiliaPagosForm() {
         )}
       </section>
 
-      {/* ── PASO 2: Opción Hermanos (Solo si el principal ya está confirmado) ── */}
+      {/* ── PASO 2: Opción Hermanos (hasta 6 participantes totales) ── */}
       {confirmadoPrincipal && (
         <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
               <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
                 2
@@ -531,23 +840,29 @@ export default function FamiliaPagosForm() {
                 ¿La transferencia incluye a otros/as hermanos/as?
               </h2>
             </div>
-            {hermanos.length > 0 && !mostrarBuscarHermano && (
-              <button
-                type="button"
-                onClick={() => setMostrarBuscarHermano(true)}
-                className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:border-emerald-400 hover:text-emerald-800 transition-colors cursor-pointer"
-              >
-                <UserPlus className="h-3.5 w-3.5 text-emerald-700" />
-                <span>Agregar otro/a hermano/a</span>
-              </button>
-            )}
+
+            <div className="flex items-center gap-2">
+              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-[11px] font-semibold text-slate-600">
+                {1 + hermanos.length}/{MAX_PARTICIPANTES_POR_PAGO} participantes
+              </span>
+              {hermanos.length > 0 && !mostrarBuscarHermano && !limiteParticipantesAlcanzado && (
+                <button
+                  type="button"
+                  disabled={enviandoActivo}
+                  onClick={() => setMostrarBuscarHermano(true)}
+                  className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:border-emerald-400 hover:text-emerald-800 transition-colors disabled:opacity-50 cursor-pointer"
+                >
+                  <UserPlus className="h-3.5 w-3.5 text-emerald-700" />
+                  <span>Agregar otro/a hermano/a</span>
+                </button>
+              )}
+            </div>
           </div>
 
-          {/* Lista de hermanos agregados */}
           {hermanos.length > 0 && (
             <div className="space-y-3">
               {hermanos.map((h, idx) => (
-                <div key={h.id} className="space-y-2">
+                <div key={h.dni} className="space-y-2">
                   <div className="flex items-center justify-between rounded-2xl border border-sky-300 bg-sky-50/60 p-4">
                     <div className="flex items-center gap-3">
                       <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-sky-600 text-white font-black text-xs">
@@ -567,8 +882,9 @@ export default function FamiliaPagosForm() {
                     </div>
                     <button
                       type="button"
-                      onClick={() => handleQuitarHermano(h.id)}
-                      className="flex items-center gap-1 text-xs text-rose-600 hover:text-rose-800 font-medium cursor-pointer"
+                      disabled={enviandoActivo}
+                      onClick={() => handleQuitarHermano(h.dni)}
+                      className="flex items-center gap-1 text-xs text-rose-600 hover:text-rose-800 font-medium disabled:opacity-40 cursor-pointer"
                       title="Quitar hermano/a"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
@@ -581,17 +897,25 @@ export default function FamiliaPagosForm() {
             </div>
           )}
 
-          {/* Mensaje inicial cuando no hay hermanos y no se está buscando */}
+          {limiteParticipantesAlcanzado && (
+            <p className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
+              Se alcanzó el límite máximo de {MAX_PARTICIPANTES_POR_PAGO} participantes por envío. Si necesitás informar más integrantes, realizá un segundo envío con el mismo comprobante aclarando en observaciones.
+            </p>
+          )}
+
           {hermanos.length === 0 && !mostrarBuscarHermano && (
             <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50/60 p-4 flex flex-col sm:flex-row items-center justify-between gap-3">
               <div className="flex items-center gap-2.5 text-xs text-slate-600 text-center sm:text-left">
                 <Users className="h-4 w-4 text-slate-400 shrink-0" />
-                <span>Si hiciste una única transferencia bancaria para dos o más hermanos/as, podés vincularlos ahora.</span>
+                <span>
+                  Si hiciste una única transferencia bancaria para dos o más hermanos/as (hasta {MAX_PARTICIPANTES_POR_PAGO} participantes), podés vincularlos ahora.
+                </span>
               </div>
               <button
                 type="button"
+                disabled={enviandoActivo}
                 onClick={() => setMostrarBuscarHermano(true)}
-                className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:border-emerald-400 hover:text-emerald-800 transition-colors cursor-pointer shrink-0"
+                className="flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-700 hover:border-emerald-400 hover:text-emerald-800 transition-colors disabled:opacity-50 cursor-pointer shrink-0"
               >
                 <UserPlus className="h-3.5 w-3.5 text-emerald-700" />
                 <span>Agregar hermano/a</span>
@@ -599,8 +923,7 @@ export default function FamiliaPagosForm() {
             </div>
           )}
 
-          {/* Formulario búsqueda hermano */}
-          {mostrarBuscarHermano && (
+          {mostrarBuscarHermano && !limiteParticipantesAlcanzado && (
             <form onSubmit={handleBuscarHermano} className="space-y-4 rounded-2xl border border-slate-200 bg-slate-50 p-4">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold uppercase tracking-wider text-slate-700">
@@ -608,6 +931,7 @@ export default function FamiliaPagosForm() {
                 </span>
                 <button
                   type="button"
+                  disabled={buscandoHermano || enviandoActivo}
                   onClick={() => {
                     setMostrarBuscarHermano(false);
                     setHermanoEncontrado(null);
@@ -628,13 +952,13 @@ export default function FamiliaPagosForm() {
                   placeholder="DNI del hermano/a"
                   value={dniHermano}
                   onChange={(e) => setDniHermano(e.target.value.replace(/\D/g, ""))}
-                  disabled={buscandoHermano}
+                  disabled={buscandoHermano || enviandoActivo}
                   maxLength={9}
                   className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-mono text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
                 />
                 <button
                   type="submit"
-                  disabled={buscandoHermano || !dniHermano.trim()}
+                  disabled={buscandoHermano || enviandoActivo || !dniHermano.trim()}
                   className="flex items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#009B4D] transition-all disabled:opacity-50 cursor-pointer"
                 >
                   {buscandoHermano ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Search className="h-3.5 w-3.5" />}
@@ -665,8 +989,9 @@ export default function FamiliaPagosForm() {
                     </div>
                     <button
                       type="button"
+                      disabled={enviandoActivo}
                       onClick={() => handleAgregarHermano(hermanoEncontrado)}
-                      className="rounded-xl bg-[#009B4D] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#007a3d] cursor-pointer"
+                      className="rounded-xl bg-[#009B4D] px-3.5 py-1.5 text-xs font-bold text-white hover:bg-[#007a3d] disabled:opacity-50 cursor-pointer"
                     >
                       Confirmar y agregar
                     </button>
@@ -683,7 +1008,6 @@ export default function FamiliaPagosForm() {
       {/* ── PASO 3 & 4: Monto, Datos Bancarios y Comprobante ── */}
       {confirmadoPrincipal && inscriptoPrincipal && (
         <form onSubmit={handleSubmitFinal} className="space-y-8 animate-in fade-in duration-300">
-          {/* Forma de pago (Transferencia / Efectivo) */}
           <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
             <div className="flex items-center gap-2.5">
               <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
@@ -704,7 +1028,7 @@ export default function FamiliaPagosForm() {
                     setEsEfectivo(checked);
                     if (!checked) setRecibidoPor("");
                   }}
-                  disabled={isSubmitting}
+                  disabled={enviandoActivo}
                   className="h-5 w-5 rounded-md border-slate-300 text-[#009B4D] focus:ring-[#009B4D] cursor-pointer"
                 />
                 <span className="text-sm font-semibold text-slate-800">
@@ -720,10 +1044,11 @@ export default function FamiliaPagosForm() {
                   <input
                     type="text"
                     required
+                    maxLength={120}
                     placeholder="Ej: Facu, Vasco, Juampi, Facu Rojas..."
                     value={recibidoPor}
                     onChange={(e) => setRecibidoPor(e.target.value)}
-                    disabled={isSubmitting}
+                    disabled={enviandoActivo}
                     className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
                   />
                   <p className="text-xs text-slate-500">
@@ -734,7 +1059,6 @@ export default function FamiliaPagosForm() {
             </div>
           </section>
 
-          {/* Tarjeta de Datos Bancarios o Aviso de Efectivo */}
           <section className="space-y-2">
             {esEfectivo ? (
               <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 sm:p-5 shadow-xs space-y-2">
@@ -765,7 +1089,7 @@ export default function FamiliaPagosForm() {
             )}
           </section>
 
-          {/* Paso 3: Asignación de Montos */}
+          {/* Paso 3: Asignación de Montos Enteros */}
           <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
             <div className="flex items-center gap-2.5">
               <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
@@ -777,7 +1101,6 @@ export default function FamiliaPagosForm() {
             </div>
 
             <div className="space-y-3">
-              {/* Monto para Principal */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   Monto a imputar a {inscriptoPrincipal.nombre} {inscriptoPrincipal.apellido} ($) *
@@ -786,35 +1109,42 @@ export default function FamiliaPagosForm() {
                   <input
                     type="number"
                     min="1"
+                    max={MAX_MONTO_PARTICIPANTE}
+                    step="1"
                     required
+                    disabled={enviandoActivo}
                     value={montoPrincipal}
                     onChange={(e) => setMontoPrincipal(e.target.value)}
                     placeholder={`Saldo restante: ${inscriptoPrincipal.saldoPendiente}`}
-                    className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
+                    className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
                   />
-                  {inscriptoPrincipal.saldoPendiente > 0 && montoPrincipal !== String(inscriptoPrincipal.saldoPendiente) && (
-                    <button
-                      type="button"
-                      onClick={() => setMontoPrincipal(String(inscriptoPrincipal.saldoPendiente))}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-200 cursor-pointer"
-                    >
-                      Saldar total
-                    </button>
-                  )}
+                  {inscriptoPrincipal.saldoPendiente > 0 &&
+                    montoPrincipal !== String(Math.trunc(inscriptoPrincipal.saldoPendiente)) && (
+                      <button
+                        type="button"
+                        disabled={enviandoActivo}
+                        onClick={() =>
+                          setMontoPrincipal(String(Math.trunc(inscriptoPrincipal.saldoPendiente)))
+                        }
+                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-200 disabled:opacity-50 cursor-pointer"
+                      >
+                        Saldar total
+                      </button>
+                    )}
                 </div>
               </div>
 
-              {/* Monto para cada Hermano (si aplica) */}
               {hermanos.map((h) => (
-                <div key={h.id}>
+                <div key={h.dni}>
                   <div className="flex items-center justify-between mb-1">
                     <label className="block text-xs font-semibold text-slate-700">
                       Monto a imputar a su hermano/a {h.inscripto.nombre} {h.inscripto.apellido} ($) *
                     </label>
                     <button
                       type="button"
-                      onClick={() => handleQuitarHermano(h.id)}
-                      className="text-[11px] text-rose-600 hover:text-rose-800 font-medium cursor-pointer"
+                      disabled={enviandoActivo}
+                      onClick={() => handleQuitarHermano(h.dni)}
+                      className="text-[11px] text-rose-600 hover:text-rose-800 font-medium disabled:opacity-40 cursor-pointer"
                     >
                       Quitar
                     </button>
@@ -823,26 +1153,35 @@ export default function FamiliaPagosForm() {
                     <input
                       type="number"
                       min="1"
+                      max={MAX_MONTO_PARTICIPANTE}
+                      step="1"
                       required
+                      disabled={enviandoActivo}
                       value={h.monto}
-                      onChange={(e) => handleActualizarMontoHermano(h.id, e.target.value)}
+                      onChange={(e) => handleActualizarMontoHermano(h.dni, e.target.value)}
                       placeholder={`Saldo restante: ${h.inscripto.saldoPendiente}`}
-                      className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
+                      className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
                     />
-                    {h.inscripto.saldoPendiente > 0 && h.monto !== String(h.inscripto.saldoPendiente) && (
-                      <button
-                        type="button"
-                        onClick={() => handleActualizarMontoHermano(h.id, String(h.inscripto.saldoPendiente))}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-sky-100 px-2 py-0.5 text-[11px] font-bold text-sky-800 hover:bg-sky-200 cursor-pointer"
-                      >
-                        Saldar total
-                      </button>
-                    )}
+                    {h.inscripto.saldoPendiente > 0 &&
+                      h.monto !== String(Math.trunc(h.inscripto.saldoPendiente)) && (
+                        <button
+                          type="button"
+                          disabled={enviandoActivo}
+                          onClick={() =>
+                            handleActualizarMontoHermano(
+                              h.dni,
+                              String(Math.trunc(h.inscripto.saldoPendiente)),
+                            )
+                          }
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-sky-100 px-2 py-0.5 text-[11px] font-bold text-sky-800 hover:bg-sky-200 disabled:opacity-50 cursor-pointer"
+                        >
+                          Saldar total
+                        </button>
+                      )}
                   </div>
                 </div>
               ))}
 
-              {/* Total acumulado */}
               <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between text-xs sm:text-sm">
                 <span className="font-semibold text-slate-700">
                   {esEfectivo ? "Monto total en efectivo:" : "Monto total de la transferencia:"}
@@ -866,36 +1205,44 @@ export default function FamiliaPagosForm() {
             </div>
 
             <div className="space-y-4">
-              {/* Archivo obligatorio */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
                   {esEfectivo
-                    ? "Foto del recibo en papel entregado (imagen o PDF) *"
-                    : "Adjuntar Comprobante (imagen o PDF) *"}
+                    ? "Foto del recibo en papel entregado (JPG, PNG, WEBP o PDF · máx. 10 MB) *"
+                    : "Adjuntar Comprobante (JPG, PNG, WEBP o PDF · máx. 10 MB) *"}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
                     ref={fileInputRef}
                     type="file"
                     required
-                    accept="image/*,application/pdf"
-                    onChange={(e) => {
-                      if (e.target.files && e.target.files[0]) {
-                        setComprobante(e.target.files[0]);
-                      }
-                    }}
-                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-emerald-100 file:text-emerald-800 hover:file:bg-emerald-200 cursor-pointer"
+                    disabled={enviandoActivo}
+                    accept={ACCEPT_COMPROBANTE}
+                    onChange={handleSeleccionarArchivo}
+                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-emerald-100 file:text-emerald-800 hover:file:bg-emerald-200 disabled:opacity-50 cursor-pointer"
                   />
                 </div>
-                {comprobante && (
-                  <p className="mt-1 text-[11px] text-emerald-700 flex items-center gap-1 font-medium">
-                    <FileCheck className="h-3.5 w-3.5" />
-                    Archivo seleccionado: <strong>{comprobante.name}</strong>
+                <p className="mt-1 text-[11px] text-slate-400">
+                  Formatos soportados: JPG, JPEG, PNG, WEBP o PDF (hasta 10 MB).
+                </p>
+
+                {errorArchivo && (
+                  <p className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-rose-700">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                    <span>{errorArchivo}</span>
+                  </p>
+                )}
+
+                {comprobante && !errorArchivo && (
+                  <p className="mt-1.5 text-[11px] text-emerald-700 flex items-center gap-1 font-medium">
+                    <FileCheck className="h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Archivo listo: <strong>{comprobante.name}</strong> ({formatTamanoArchivo(comprobante.size)})
+                    </span>
                   </p>
                 )}
               </div>
 
-              {/* Teléfono / WhatsApp de contacto */}
               <div>
                 <label htmlFor="contacto-tel" className="block text-xs font-semibold text-slate-700 mb-1">
                   Teléfono / WhatsApp de contacto{" "}
@@ -904,17 +1251,18 @@ export default function FamiliaPagosForm() {
                 <input
                   id="contacto-tel"
                   type="text"
+                  maxLength={80}
+                  disabled={enviandoActivo}
                   placeholder="Ej: 299 1234567 (Mamá de Juan)"
                   value={telefono}
                   onChange={(e) => setTelefono(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
+                  className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
                 />
                 <p className="mt-0.5 text-[11px] text-slate-400">
                   Para que el coordinador/a pueda contactarte directamente ante cualquier duda.
                 </p>
               </div>
 
-              {/* Observaciones */}
               <div>
                 <label htmlFor="obs-text" className="block text-xs font-semibold text-slate-700 mb-1">
                   Aclaraciones / Observaciones{" "}
@@ -923,35 +1271,54 @@ export default function FamiliaPagosForm() {
                 <textarea
                   id="obs-text"
                   rows={2}
+                  maxLength={500}
+                  disabled={enviandoActivo}
                   value={observaciones}
                   onChange={(e) => setObservaciones(e.target.value)}
                   placeholder="Ej: Cuota 1 de 2, transferido desde la cuenta del abuelo..."
-                  className="w-full rounded-xl border border-slate-300 bg-white p-2.5 text-xs text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 resize-none"
+                  className="w-full rounded-xl border border-slate-300 bg-white p-2.5 text-xs text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 resize-none disabled:bg-slate-50"
                 />
               </div>
 
+              {faseEnvio !== "idle" && (
+                <div className="flex items-center gap-2.5 rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs font-medium text-sky-900">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-700" />
+                  <span>
+                    {faseEnvio === "preparando" &&
+                      "Paso 1/3 · Validando datos y autorizando subida segura…"}
+                    {faseEnvio === "subiendo" &&
+                      "Paso 2/3 · Subiendo comprobante de forma directa al almacenamiento…"}
+                    {faseEnvio === "confirmando" &&
+                      "Paso 3/3 · Verificando integridad del archivo y registrando pago…"}
+                  </span>
+                </div>
+              )}
+
               {errorEnvio && (
-                <div className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
-                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-500" />
+                <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 p-3 text-xs text-rose-800">
+                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-500 mt-0.5" />
                   <span>{errorEnvio}</span>
                 </div>
               )}
 
-              {/* Botón Enviar */}
               <button
                 type="submit"
-                disabled={isSubmitting || montoTotalTransferido <= 0 || !comprobante}
+                disabled={enviandoActivo || montoTotalTransferido <= 0 || !comprobante || Boolean(errorArchivo)}
                 className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#009B4D] py-3.5 text-sm font-bold text-white shadow-lg shadow-emerald-700/20 hover:bg-[#007a3d] transition-all disabled:opacity-50 cursor-pointer"
               >
-                {isSubmitting ? (
+                {enviandoActivo ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
-                    Enviando comprobante…
+                    <span>
+                      {faseEnvio === "preparando" && "Autorizando envío…"}
+                      {faseEnvio === "subiendo" && "Subiendo comprobante…"}
+                      {(faseEnvio === "confirmando" || faseEnvio === "idle") && "Confirmando pago…"}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Upload className="h-4 w-4" />
-                    Informar Pago ({formatPrecio(montoTotalTransferido)})
+                    <span>Informar Pago ({formatPrecio(montoTotalTransferido)})</span>
                   </>
                 )}
               </button>

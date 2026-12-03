@@ -28,10 +28,10 @@ flowchart TD
     subgraph P2["PASO 2 — Reporte de Pago Familiar (/campamento/pagos)"]
         B1["Familia ingresa DNI del participante"]
         B2["Sistema muestra saldo restante\ny alerta si hay pago previo rechazado"]
-        B3["Opcional: Suma segundo hermano\ny desglosa montos parciales"]
-        B4["Adjunta comprobante bancario (imagen/PDF)"]
+        B3["Opcional: Suma hermanos/as (hasta 6 participantes)\ny desglosa montos enteros"]
+        B4["Adjunta comprobante (JPG, PNG, WEBP o PDF <= 10 MB)"]
         B5["Envía formulario de pago"]
-        B6["Comprobante sube a 'comprobantes-campa'\nPago queda en estado PENDIENTE\n(No modifica el saldo aún)"]
+        B6["Subida directa con URL firmada a 'comprobantes-campa'\nVerificación en servidor (magic bytes + SHA-256)\nPago queda en estado PENDIENTE"]
     end
 
     %% Paso 3: Auditoría por Coordinación
@@ -70,11 +70,11 @@ flowchart TD
 ### Circuito 2: Reporte Familiar de Pagos (/campamento/pagos)
 1. **Identificación y Consulta de Saldo:** La familia ingresa el DNI del participante. El sistema busca la ficha y presenta: Nombre, Etapa, Destino, Total ya abonado (solo pagos aprobados) y Saldo pendiente.
 2. **Alerta de Pagos Rechazados:** Si el participante posee pagos observados previamente por coordinación, se destaca un recuadro de advertencia con la fecha y el motivo exacto del rechazo.
-3. **Flujo de Hermanos:** La familia puede activar la opción de incluir a un hermano en la misma transferencia. Al ingresar el DNI del segundo hijo, se valida su ficha y se habilita un desglose de importes parciales (ej: \$100.000 para el hijo 1 y \$100.000 para el hijo 2).
+3. **Flujo de Hermanos:** La familia puede agregar dinámicamente uno o más hermanos/as en la misma operación (hasta 6 participantes en total). Al ingresar el DNI de cada hermano/a, se valida su ficha y se habilita el desglose de importes enteros para cada uno.
 4. **Modalidad Efectivo o Transferencia:**
    - Si se abona por transferencia, se adjunta el comprobante bancario.
    - Si se abona en mano, se marca "¿Es pago en efectivo?", se ingresa el nombre de quien cobró (`recibido_por`) y se adjunta foto del recibo de papel entregado.
-5. **Subida y Persistencia:** Se adjunta el archivo (imagen o PDF hasta 10 MB) y teléfono de contacto. El Server Action `subirPagoFamilia` sube el archivo a Storage y crea los registros en `pagos` con `estado = 'PENDIENTE'` y `subido_por = 'FAMILIA'`. El saldo restante no se descuenta hasta que coordinación audite el comprobante.
+5. **Subida Directa Autorizada y Persistencia:** Se adjunta el archivo (JPG, PNG, WEBP o PDF hasta 10 MB) y teléfono de contacto. Primero `prepararSubidaPagoFamilia` valida los datos, reclama idempotencia y emite una URL firmada efímera hacia `comprobantes-campa`; el navegador sube el archivo directamente a Storage y luego `confirmarSubidaPagoFamilia` verifica en el servidor tamaño real, magic bytes y `SHA-256` antes de asentar los registros en `pagos` con `estado = 'PENDIENTE'` y `subido_por = 'FAMILIA'`. El saldo restante no se descuenta hasta que coordinación audite el comprobante.
 
 ### Circuito 3: Auditoría en el Portal de Coordinación
 1. **Acceso por Etapa (`/campamento/coordinacion`):**
@@ -83,7 +83,7 @@ flowchart TD
    - Tipea el PIN de la etapa.
    - Si la etapa conserva el PIN default (`crv2027-e[X]`), se muestra un banner amarillo recomendando el cambio de contraseña desde el modal integrado.
 2. **Pestaña Pagos Pendientes:**
-   - Exhibe tarjetas con participante, DNI, monto informado, teléfono y enlace directo al archivo de comprobante.
+   - Exhibe tarjetas con participante, DNI, monto informado, teléfono y botón autenticado para abrir el comprobante (solicita al servidor una URL firmada temporal de 120 segundos tras verificar sesión y etapa).
    - **Identificación del Medio de Pago:** Visualiza con claridad `💵 Efectivo · Recibió: [nombre]` o `🏦 Transferencia`.
    - **Edición Previa:** El coordinador puede abrir el modal de edición para corregir el cobrador o cambiar la modalidad de pago, pudiendo optar por "Guardar cambios" o "Guardar y Aprobar", además de actualizar o agregar observaciones.
    - **Aprobar:** Abre un modal de confirmación donde el coordinador puede incluir una observación opcional (ej: «Paga junto con su hermano; el comprobante corresponde a ambos») antes de validar. Cambia el registro a `APROBADO`, deduce el importe del saldo restante del participante y actualiza las métricas de recaudación de la etapa.
@@ -102,5 +102,5 @@ flowchart TD
    - Selector dinámico de Etapa según el campamento seleccionado.
    - Filtros por estado de pago (Al día, Parcial, Sin pagos, Con dificultad económica, Pagos en revisión, Comprobante compartido).
    - Buscador reactivo por DNI, apellido, nombre o teléfono informado en pagos.
-4. **Ficha Individual:** Modal con la información personal y médica de la inscripción, desglose contable, último teléfono informado con fecha de registro, historial de pagos con enlaces a comprobantes en Storage y detalle de participantes vinculados por comprobantes compartidos.
+4. **Ficha Individual:** Modal con la información personal y médica de la inscripción, desglose contable, último teléfono informado con fecha de registro, historial de pagos con apertura autenticada de comprobantes privados (URL firmada temporal de 120 segundos generada en servidor) y detalle de participantes vinculados por comprobantes compartidos.
 5. **Exportación a Excel:** Generación en el servidor de archivos `.xlsx` para todos los inscriptos o el subconjunto filtrado. Preserva ceros a la izquierda en DNI mediante formato de celda de texto (`t: 's'`, `z: '@'`) y ordena alfabéticamente por apellido y nombre.

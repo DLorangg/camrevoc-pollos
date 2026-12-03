@@ -4,6 +4,7 @@ import * as XLSX from "xlsx";
 import { createCampamentoClient } from "@/lib/supabase/campamento";
 import { verificarAdminGeneralSession } from "./admin-general-auth";
 import { normalizarEtapa } from "@/config/campamento-coordinadores";
+import { coincideFiltroRol } from "@/lib/campamento/filtros-inscriptos";
 import type {
   InscriptoCampamento,
   PagoCampamento,
@@ -361,6 +362,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
 export interface FiltrosExportacionCampamento {
   destino?: string; // "Junín" | "Regina" | "" (Todos)
   etapa?: string; // "1".."7" | "" (Todas)
+  rol?: string; // "TODOS" | rol real presente en los datos
   estadoPago?: string; // "TODOS" | "PAGADOS" | "PARCIALES" | "PENDIENTES" | "DIFICULTAD" | "REVISION" | "COMPARTIDO"
   busqueda?: string;
 }
@@ -399,6 +401,10 @@ export async function exportarCampamentoExcelAction(
       if (numEtapa) {
         inscriptos = inscriptos.filter((i) => normalizarEtapa(i.etapa) === numEtapa);
       }
+    }
+
+    if (filtros.rol && filtros.rol !== "TODOS") {
+      inscriptos = inscriptos.filter((i) => coincideFiltroRol(i.rol, filtros.rol));
     }
 
     if (filtros.estadoPago && filtros.estadoPago !== "TODOS") {

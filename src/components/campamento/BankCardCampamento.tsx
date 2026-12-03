@@ -113,12 +113,6 @@ export default function BankCardCampamento() {
           </div>
         </div>
       </div>
-
-      {/* Leyenda aclaratoria */}
-      <p className="text-xs text-slate-500 leading-relaxed px-1">
-        Recordá que una vez realizada la transferencia, debés enviarle el
-        comprobante al coordinador/a de tu etapa por WhatsApp.
-      </p>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
@@ -31,6 +31,12 @@ import type {
 import type { CoordinadorConfig } from "@/config/campamento-coordinadores";
 import { logoutCoordinador } from "@/app/campamento/actions/coordinacion-auth";
 import { formatPrecio } from "@/config/campamento";
+import {
+  FILTRO_ROL_TODOS,
+  coincideFiltroRol,
+  contarInscriptosPorRol,
+  obtenerRolesDisponibles,
+} from "@/lib/campamento/filtros-inscriptos";
 import GestionPagosModal from "./GestionPagosModal";
 import CambiarPinModal from "./CambiarPinModal";
 import PagosPendientesSection from "./PagosPendientesSection";
@@ -62,6 +68,7 @@ export default function EtapaDashboard({
   const [tabActual, setTabActual] = useState<TabDashboard>("INSCRIPTOS");
   const [busqueda, setBusqueda] = useState("");
   const [filtro, setFiltro] = useState<FiltroEstado>("TODOS");
+  const [filtroRol, setFiltroRol] = useState<string>(FILTRO_ROL_TODOS);
   const [inscriptoSeleccionado, setInscriptoSeleccionado] = useState<InscriptoConPagos | null>(null);
   const [modalPinAbierto, setModalPinAbierto] = useState(false);
   const [esDefaultPin, setEsDefaultPin] = useState(defaultPinInicial);
@@ -75,26 +82,57 @@ export default function EtapaDashboard({
     });
   };
 
-  // Filtrado de inscriptos
-  const inscriptosFiltrados = inscriptos.filter((item) => {
-    // Búsqueda por texto (nombre, apellido, dni)
-    const q = busqueda.trim().toLowerCase();
-    const matchTexto =
-      !q ||
-      item.nombre.toLowerCase().includes(q) ||
-      item.apellido.toLowerCase().includes(q) ||
-      item.dni.includes(q);
+  // Roles reales disponibles exclusivamente en esta etapa (no muestra roles inexistentes)
+  const rolesDisponibles = useMemo(
+    () => obtenerRolesDisponibles(inscriptos),
+    [inscriptos],
+  );
+  const conteoPorRol = useMemo(
+    () => contarInscriptosPorRol(inscriptos),
+    [inscriptos],
+  );
 
-    if (!matchTexto) return false;
+  const cantidadFiltrosActivos = useMemo(() => {
+    let count = 0;
+    if (filtroRol !== FILTRO_ROL_TODOS) count++;
+    if (filtro !== "TODOS") count++;
+    if (busqueda.trim().length > 0) count++;
+    return count;
+  }, [filtroRol, filtro, busqueda]);
 
-    // Filtro por estado
-    if (filtro === "PENDIENTES") return item.estadoPago === "PENDIENTE";
-    if (filtro === "PARCIALES") return item.estadoPago === "PARCIAL";
-    if (filtro === "PAGADOS") return item.estadoPago === "PAGADO";
-    if (filtro === "DIFICULTAD") return item.dificultad_pago;
+  const limpiarFiltros = () => {
+    setFiltroRol(FILTRO_ROL_TODOS);
+    setFiltro("TODOS");
+    setBusqueda("");
+  };
 
-    return true;
-  });
+  // Filtrado de inscriptos (solo sobre los inscriptos autorizados de esta etapa)
+  const inscriptosFiltrados = useMemo(
+    () =>
+      inscriptos.filter((item) => {
+        // Búsqueda por texto (nombre, apellido, dni)
+        const q = busqueda.trim().toLowerCase();
+        const matchTexto =
+          !q ||
+          item.nombre.toLowerCase().includes(q) ||
+          item.apellido.toLowerCase().includes(q) ||
+          item.dni.includes(q);
+
+        if (!matchTexto) return false;
+
+        // Filtro por rol
+        if (!coincideFiltroRol(item.rol, filtroRol)) return false;
+
+        // Filtro por estado
+        if (filtro === "PENDIENTES") return item.estadoPago === "PENDIENTE";
+        if (filtro === "PARCIALES") return item.estadoPago === "PARCIAL";
+        if (filtro === "PAGADOS") return item.estadoPago === "PAGADO";
+        if (filtro === "DIFICULTAD") return item.dificultad_pago;
+
+        return true;
+      }),
+    [inscriptos, busqueda, filtroRol, filtro],
+  );
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 pb-16">
@@ -346,45 +384,112 @@ export default function EtapaDashboard({
                   )}
                 </div>
 
-                {/* Contador de resultados */}
-                <div className="text-xs text-slate-500 shrink-0 self-center">
-                  Mostrando <strong>{inscriptosFiltrados.length}</strong> de{" "}
-                  <strong>{inscriptos.length}</strong> inscriptos
+                {/* Contador de resultados e indicador de filtros activos */}
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 shrink-0 self-center">
+                  <span>
+                    Mostrando <strong>{inscriptosFiltrados.length}</strong> de{" "}
+                    <strong>{inscriptos.length}</strong> inscriptos
+                  </span>
+                  {cantidadFiltrosActivos > 0 && (
+                    <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                      {cantidadFiltrosActivos}{" "}
+                      {cantidadFiltrosActivos === 1 ? "filtro activo" : "filtros activos"}
+                    </span>
+                  )}
                 </div>
               </div>
 
-          {/* Filtros rápidos por estado */}
-          <div className="flex flex-wrap items-center gap-1.5 pt-1">
-            <span className="text-xs font-semibold text-slate-400 mr-1">Filtro:</span>
-            {[
-              { id: "TODOS", label: "Todos" },
-              { id: "PENDIENTES", label: "Pendientes", badgeColor: "bg-rose-100 text-rose-800" },
-              { id: "PARCIALES", label: "Pagos Parciales", badgeColor: "bg-amber-100 text-amber-800" },
-              { id: "PAGADOS", label: "Pagados", badgeColor: "bg-emerald-100 text-emerald-800" },
-              { id: "DIFICULTAD", label: "Con Dificultad de Pago", badgeColor: "bg-purple-100 text-purple-800" },
-            ].map((f) => (
+          {/* Filtro por Rol (solo roles reales presentes en esta etapa) */}
+          {rolesDisponibles.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              <span className="text-xs font-semibold text-slate-400 mr-1">Rol:</span>
               <button
-                key={f.id}
                 type="button"
-                onClick={() => setFiltro(f.id as FiltroEstado)}
+                onClick={() => setFiltroRol(FILTRO_ROL_TODOS)}
                 className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
-                  filtro === f.id
-                    ? "bg-[#009B4D] text-white shadow-2xs"
+                  filtroRol === FILTRO_ROL_TODOS
+                    ? "bg-slate-900 text-white shadow-2xs"
                     : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                 }`}
               >
-                {f.label}
+                Todos los roles
               </button>
-            ))}
+              {rolesDisponibles.map((rolItem) => {
+                const count = conteoPorRol[rolItem.toUpperCase()] ?? 0;
+                const activo = filtroRol === rolItem;
+                return (
+                  <button
+                    key={rolItem}
+                    type="button"
+                    onClick={() => setFiltroRol(rolItem)}
+                    className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                      activo
+                        ? "bg-[#009B4D] text-white shadow-2xs"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                    }`}
+                  >
+                    {rolItem} ({count})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Filtros rápidos por estado */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-semibold text-slate-400 mr-1">Estado:</span>
+              {[
+                { id: "TODOS", label: "Todos" },
+                { id: "PENDIENTES", label: "Pendientes", badgeColor: "bg-rose-100 text-rose-800" },
+                { id: "PARCIALES", label: "Pagos Parciales", badgeColor: "bg-amber-100 text-amber-800" },
+                { id: "PAGADOS", label: "Pagados", badgeColor: "bg-emerald-100 text-emerald-800" },
+                { id: "DIFICULTAD", label: "Con Dificultad de Pago", badgeColor: "bg-purple-100 text-purple-800" },
+              ].map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFiltro(f.id as FiltroEstado)}
+                  className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition-all cursor-pointer ${
+                    filtro === f.id
+                      ? "bg-[#009B4D] text-white shadow-2xs"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {cantidadFiltrosActivos > 0 && (
+              <button
+                type="button"
+                onClick={limpiarFiltros}
+                className="text-xs font-bold text-[#009B4D] hover:underline cursor-pointer"
+              >
+                Limpiar filtros
+              </button>
+            )}
           </div>
         </section>
 
         {/* Tabla / Lista de Inscriptos */}
         <section className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xs">
           {inscriptosFiltrados.length === 0 ? (
-            <div className="p-12 text-center text-slate-500">
-              <p className="text-base font-semibold">No se encontraron inscriptos con los filtros actuales.</p>
-              <p className="mt-1 text-xs text-slate-400">Probá modificando el término de búsqueda o el filtro.</p>
+            <div className="p-12 text-center text-slate-500 space-y-3">
+              <div>
+                <p className="text-base font-semibold">No se encontraron inscriptos con los filtros actuales.</p>
+                <p className="mt-1 text-xs text-slate-400">Probá modificando el término de búsqueda o los filtros aplicados.</p>
+              </div>
+              {cantidadFiltrosActivos > 0 && (
+                <button
+                  type="button"
+                  onClick={limpiarFiltros}
+                  className="inline-flex items-center rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+                >
+                  Limpiar filtros
+                </button>
+              )}
             </div>
           ) : (
             <div className="overflow-x-auto">

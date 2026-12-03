@@ -88,3 +88,15 @@ Existen dos tipos de propuestas en `public/Buzos/Delante/`:
   - Resultados de Logo en Manga (Sí vs. No con barras comparativas independientes).
   - Resultados clasificados por Color (votos y %).
   - Tabla de auditoría con el detalle de cada voto, acceso a la propuesta y fecha de última modificación.
+
+---
+
+## 5. Inscripción a Buzos (`/buzos/inscripcion`) — exclusiva para animadores
+
+- **Acceso:** código compartido de animadores en la variable de entorno `BUZOS_ANIMADORES_PASSWORD` (sin fallback a `ADMIN_PASSWORD`: si falta, se deniega). Sesión en cookie HTTP-Only `buzos_animador_session` con token HMAC-SHA256 derivado del código (8 h). Lógica en [`animadores-auth.ts`](file:///mnt/HDD/proyectos/camrevoc-pollos/src/app/buzos/actions/animadores-auth.ts). Sin sesión válida solo se muestra el formulario de código; ni el modelo ni el formulario se renderizan, y la Server Action `registrarInscripcionBuzo` rechaza la escritura.
+- **Contenido:** modelo ganador real calculado desde `buzos_votos` (mismos criterios independientes del panel admin; empate → orden del catálogo) en [`ganador.ts`](file:///mnt/HDD/proyectos/camrevoc-pollos/src/lib/buzos/ganador.ts), guía de talles y formulario (nombre, apellido, DNI de 7 a 9 dígitos, talle).
+- **Guía de talles:** pendiente; no existe imagen cargada. Al disponerla, definir `GUIA_TALLES_SRC` en [`buzos-inscripcion.ts`](file:///mnt/HDD/proyectos/camrevoc-pollos/src/config/buzos-inscripcion.ts).
+- **Duplicados:** índice único por DNI en `buzos_inscripciones`; el servidor informa «Ya existe una inscripción registrada con ese DNI».
+- **Precio:** `PRECIO_BUZO` es `null` (no confirmado) y no se muestra. Al definirlo, se guarda en `precio_unitario` desde el servidor. No hay pagos todavía.
+- **Base de datos:** requiere ejecutar manualmente [`inscripcion-schema.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/buzos/inscripcion-schema.sql) en `camrevoc-pollos`.
+- **Limitaciones:** el código es compartido (no identifica a la persona ni hay auditoría individual) y no hay límite de intentos de login. No hay panel para listar inscripciones aún.
