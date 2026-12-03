@@ -126,4 +126,29 @@ Para temporadas futuras o revisiones estructurales, se evaluaron tres alternativ
 
 **Decisión Vigente:** Se mantiene la operatoria actual por DNI con las mitigaciones de Fase 2 (rate limiting, DTO allowlist estricto, capability token e idempotencia) para asegurar que las familias completen la carga de transferencias sin barreras de entrada ni pérdida de comprobantes.
 
+---
+
+## 8. Bajas Administrativas y Devoluciones
+
+1. **Ámbito Exclusivo de Operación:** Las bajas administrativas y la confirmación de devoluciones solo pueden realizarse desde el **panel de coordinación de etapa** (`/campamento/etapa/[etapa]`). Admin General mantiene perfil de solo lectura sobre la nómina y las bajas.
+2. **Preservación Histórica (Sin Borrado Físico):** Dar de baja a un participante marca `estado_inscripcion = 'BAJA'` con fecha, coordinador y motivo opcional, sin eliminar físicamente la persona, sus pagos ni sus comprobantes.
+3. **Generación Condicional de Devolución:**
+   - Si el participante **no tiene pagos aprobados**, se registra únicamente la baja administrativa (sin generar movimiento contable).
+   - Si el participante **tiene pagos aprobados**, se registra la baja y se crea un movimiento independiente en `devoluciones` con estado inicial `PENDIENTE` por el importe efectivamente cobrado.
+4. **Confirmación Única de Devolución:** Desde la pestaña *Bajas y devoluciones*, coordinación puede pulsar «Marcar devolución como realizada», registrando fecha/hora y coordinador autenticado. El registro es atómico y no puede confirmarse dos veces. El pago original y sus comprobantes permanecen intactos.
+5. **Separación Contable y Operativa:**
+   - Participantes activos (`estado_inscripcion !== 'BAJA'`) alimentan los conteos operativos, el presupuesto, el saldo por cobrar y las exportaciones Excel activas.
+   - Se distinguen explícitamente: **cobrado históricamente**, **devuelto** (`REALIZADA`), **devoluciones pendientes** (`PENDIENTE`) y **dinero neto efectivamente retenido** (`cobrado_historico - devuelto`).
+   - Los participantes dados de baja no admiten nuevos pagos desde `/campamento/pagos` ni desde coordinación.
+
+---
+
+## 9. Galerías Privadas de Comprobantes e Integración con Excel
+
+1. **Generación Independiente desde Admin General:** Mediante selección múltiple (individual o todos los filtrados), Admin General puede crear una galería privada con enlace aleatorio sin PII y contraseña independiente (mostrada una sola vez y almacenada únicamente como hash `scrypt`).
+2. **Múltiples Comprobantes por Persona y Regla de Inclusión:** Se recuperan en servidor todos los comprobantes válidos asociados a pagos `APROBADO` y `PENDIENTE` (estos últimos identificados claramente como pendientes) de cada participante activo seleccionado, deduplicados por path interno de Storage y agrupados por participante. Los pagos `RECHAZADO` se excluyen de la galería (conservándose intactos para uso interno), y no se permite incorporar participantes dados de baja (`estado_inscripcion = 'BAJA'`). Las personas sin comprobantes se muestran sin error.
+3. **Privacidad y Almacenamiento:** El bucket `comprobantes-campa` permanece privado. Los archivos se sirven únicamente tras validar sesión `HttpOnly` vinculada a la galería, estado `ACTIVA`, `session_version` y pertenencia estricta del `itemId` a esa galería.
+4. **Persistencia y Revocación:** Las galerías no vencen automáticamente (siguen funcionando meses después) hasta su revocación manual desde Admin General. La revocación bloquea inmediatamente el acceso, invalida sesiones previas y conserva intactos los comprobantes originales.
+5. **Integración con Excel:** Se conservan los 3 perfiles (`rendicion`, `administrativa`, `personalizada`) y la exportación sin galería. Al exportar con galería, se incluye la columna `Comprobantes` con el enlace compartible; la contraseña nunca se incluye en el Excel ni en la URL.
+
 

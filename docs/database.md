@@ -137,6 +137,10 @@ Padrón de participantes de los campamentos de verano 2027.
 | `detalle_alimentario` | `TEXT` | `string \| null` | `NULL` | Alergias o restricciones (obligatorio si régimen es `"Otros"`). |
 | `quiere_aportar` | `BOOLEAN` | `boolean` | `DEFAULT false` | Voluntad de donar dinero o insumos. |
 | `contacto_donacion` | `TEXT` | `string \| null` | `NULL` | Teléfono / nombre para coordinar la donación. |
+| `estado_inscripcion` | `TEXT` | `"ACTIVO" \| "BAJA"` | `DEFAULT 'ACTIVO' NOT NULL` | Estado administrativo de la inscripción (baja lógica, sin borrado físico). |
+| `baja_at` | `TIMESTAMPTZ` | `string \| null` | `NULL` | Fecha y hora de la baja administrativa (`NOT NULL` si `estado_inscripcion = 'BAJA'`). |
+| `baja_por` | `TEXT` | `string \| null` | `NULL` | Coordinador de etapa autenticado que registró la baja. |
+| `baja_motivo` | `TEXT` | `string \| null` | `NULL` | Motivo u observación opcional de la baja. |
 
 #### 2. `pagos`
 Registro de transferencias bancarias o cuotas informadas por las familias o cargadas por coordinación.
@@ -243,7 +247,22 @@ RLS y `FORCE ROW LEVEL SECURITY` habilitados con `REVOKE ALL` a `PUBLIC`, `anon`
   - **Portal familiar (`/campamento/pagos`):** Subida directa autorizada de hasta `10 MB`. El Server Action `prepararSubidaPagoFamilia` valida `pagoToken`, montos, extensión y cabecera mágica, reclama idempotencia y emite una URL firmada efímera de un solo uso (`createSignedUploadUrl` con `upsert: false`) hacia `familias/{timestamp}-{hmac24}.{ext}` junto a un `uploadAuthToken` HMAC-SHA256. Tras el `PUT` directo desde el navegador, `confirmarSubidaPagoFamilia` descarga y verifica en servidor tamaño real, magic bytes y `SHA-256` antes de asentar los pagos en PostgreSQL.
   - **Coordinación (`/campamento/etapa/[etapa]`):** Subida en servidor mediante `registrarPagoCampamento` en `{etapaNum}/{inscriptoId}/{timestamp}-{filename}`. La lectura de comprobantes se realiza mediante `obtenerUrlFirmadaComprobanteCoordinador(pagoId)` (`src/app/campamento/actions/comprobantes-privados.ts`), que valida `getCampaSession()`, verifica en base de datos que el pago pertenece a un inscripto de la etapa autorizada y genera una URL firmada temporal (`createSignedUrl(path, 120)`, vencimiento 120 segundos).
   - **Tesorería / Admin General (`/campamento/admin-general`):** La lectura se realiza mediante `obtenerUrlFirmadaComprobanteAdminGeneral(pagoId)`, validando `verificarAdminGeneralSession()` y generando una URL firmada temporal de 120 segundos.
+  - **Galerías Privadas (`/campamento/galeria/[slug]/archivo/[itemId]`):** El Route Handler valida la cookie `HttpOnly` firmada (`campa_galeria_session`), comprueba en PostgreSQL que la galería siga `ACTIVA`, que `session_version` coincida y que `itemId` pertenezca a esa `galeria_id`, y entrega el binario directamente desde el bucket privado `comprobantes-campa` sin exponer URLs ni paths internos de Storage.
   - **Referencias históricas y comprobantes compartidos:** `public.pagos.comprobante_url` se conserva sin sobrescribir con URLs temporales firmadas para preservar la agrupación de comprobantes compartidos entre hermanos en Admin General; `extraerPathComprobanteCampamento` (`src/lib/campamento/comprobante-storage.ts`) extrae y valida de forma segura el path interno del bucket tanto desde URLs públicas históricas del proyecto como desde paths relativos (`familias/...` o `[1-7]/...`), rechazando dominios externos, buckets distintos o traversal (`..`).
+
+#### 7. `devoluciones` (Bajas Administrativas y Devoluciones)
+Movimientos independientes de devolución asociados a bajas administrativas. **Requiere ejecución manual** de [`docs/sql/2026-campamento-bajas-devoluciones.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-bajas-devoluciones.sql). RLS + `FORCE ROW LEVEL SECURITY`, `REVOKE ALL` a `PUBLIC`/`anon`/`authenticated`, `GRANT SELECT, INSERT, UPDATE` (sin `DELETE`) a `service_role`.
+- Columnas clave: `id`, `created_at`, `inscripto_id` (`REFERENCES inscriptos(id) ON DELETE RESTRICT`, índice `UNIQUE`), `monto > 0`, `estado` (`'PENDIENTE' | 'REALIZADA'`), `medio_devolucion` (`'EFECTIVO' | 'TRANSFERENCIA' | 'OTRO'`), `observaciones`, `creado_por`, `confirmado_por`, `confirmado_at`.
+- RPCs atómicas (`SECURITY DEFINER`, `SET search_path = pg_catalog`, `GRANT EXECUTE` exclusivo a `service_role`):
+  - `public.campa_dar_de_baja_inscripto(p_inscripto_id, p_coordinador, p_motivo, p_medio_devolucion, p_etapa_esperada)`
+  - `public.campa_aprobar_pago_campamento(p_pago_id, p_etapa_esperada, p_coordinador, p_es_efectivo, p_recibido_por, p_observaciones)` (bloquea `inscriptos FOR UPDATE` en el mismo orden que la baja para serializar concurrencia)
+  - `public.campa_confirmar_devolucion(p_devolucion_id, p_coordinador, p_observaciones)`
+
+#### 8. `galerias_comprobantes`, `galeria_inscriptos` y `galeria_comprobantes_items` (Galerías Privadas)
+Persistencia de galerías privadas de comprobantes compartibles con la Casa mediante enlace aleatorio y contraseña independiente hasheada con `scrypt`. **Requiere ejecución manual** de [`docs/sql/2026-campamento-galerias-privadas.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-galerias-privadas.sql) (también amplía `campa_rate_limits` y actualiza `public.campa_check_and_increment_rate_limit` con `'galeria_auth_ip'` y `'galeria_auth_slug'`, y crea la RPC atómica `public.campa_crear_galeria_comprobantes`). RLS + `FORCE ROW LEVEL SECURITY`, sin permiso `DELETE` para `service_role`:
+- `galerias_comprobantes`: `id`, `created_at`, `slug` (`UNIQUE`, 32 chars base64url sin PII), `titulo`, `password_hash` (`scrypt$...`), `session_version`, `estado` (`'ACTIVA' | 'REVOCADA'`), `creada_por`, `revocada_at`, `revocada_por`.
+- `galeria_inscriptos`: `galeria_id`, `inscripto_id` (`ON DELETE RESTRICT`), `orden`.
+- `galeria_comprobantes_items`: `id` (opaco expuesto al visor), `galeria_id`, `inscripto_id`, `pago_id` (`ON DELETE RESTRICT`), `storage_path` (path relativo validado; jamás URL firmada), `monto`, `fecha_pago`, `estado_pago`, `es_efectivo`, `orden`, `UNIQUE (galeria_id, inscripto_id, storage_path)`.
 
 ---
 

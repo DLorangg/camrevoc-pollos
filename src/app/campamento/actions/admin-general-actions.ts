@@ -5,7 +5,14 @@ import { createCampamentoClient } from "@/lib/supabase/campamento";
 import { verificarAdminGeneralSession } from "./admin-general-auth";
 import { normalizarEtapa } from "@/config/campamento-coordinadores";
 import { coincideFiltroRol } from "@/lib/campamento/filtros-inscriptos";
+import {
+  calcularEstadoPagoParticipante,
+  calcularResumenContableSeparado,
+  calcularTotalAprobadoParticipante,
+  esInscriptoDadoDeBaja,
+} from "@/lib/campamento/contabilidad";
 import type {
+  DevolucionCampamento,
   InscriptoCampamento,
   PagoCampamento,
   InscriptoAdminGeneral,
@@ -31,7 +38,13 @@ function formatFecha(isoStr: string): string {
 function inicializarDesglose(): DesgloseMetricasCampamento {
   return {
     totalInscriptos: 0,
+    totalBajas: 0,
     totalRecaudado: 0,
+    totalCobradoHistorico: 0,
+    totalDevuelto: 0,
+    totalDevolucionesPendientes: 0,
+    totalRecaudadoNeto: 0,
+    devolucionesPendientesCount: 0,
     totalPresupuestado: 0,
     totalSaldoPendiente: 0,
     porcentajeCobranza: 0,
@@ -64,6 +77,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
   ok: boolean;
   error?: string;
   inscriptos?: InscriptoAdminGeneral[];
+  inscriptosBaja?: InscriptoAdminGeneral[];
   metricas?: MetricasAdminGeneral;
 }> {
   const isAuth = await verificarAdminGeneralSession();
@@ -74,8 +88,8 @@ export async function obtenerDatosAdminGeneral(): Promise<{
   try {
     const supabase = createCampamentoClient();
 
-    // Consultar todos los inscriptos y todos los pagos en paralelo
-    const [inscriptosRes, pagosRes] = await Promise.all([
+    // Consultar todos los inscriptos, pagos y devoluciones en paralelo
+    const [inscriptosRes, pagosRes, devolucionesRes] = await Promise.all([
       supabase
         .from("inscriptos")
         .select("*")
@@ -86,6 +100,10 @@ export async function obtenerDatosAdminGeneral(): Promise<{
         .select("*")
         .order("created_at", { ascending: false })
         .order("id", { ascending: false }),
+      supabase
+        .from("devoluciones")
+        .select("*")
+        .order("created_at", { ascending: false }),
     ]);
 
     if (inscriptosRes.error) {
@@ -104,8 +122,20 @@ export async function obtenerDatosAdminGeneral(): Promise<{
       };
     }
 
+    if (devolucionesRes.error) {
+      console.warn("[obtenerDatosAdminGeneral] Advertencia devoluciones (puede faltar migración).");
+    }
+
     const inscriptosRaw = (inscriptosRes.data || []) as InscriptoCampamento[];
     const pagosRaw = (pagosRes.data || []) as PagoCampamento[];
+    const devolucionesRaw = (devolucionesRes.data || []) as DevolucionCampamento[];
+
+    const devolucionPorInscripto = new Map<string, DevolucionCampamento>();
+    for (const dev of devolucionesRaw) {
+      if (!devolucionPorInscripto.has(dev.inscripto_id)) {
+        devolucionPorInscripto.set(dev.inscripto_id, dev);
+      }
+    }
 
     // 1. Mapeo rápido de inscriptos por ID para lookup
     const inscriptosMap = new Map<string, InscriptoCampamento>();
@@ -160,14 +190,12 @@ export async function obtenerDatosAdminGeneral(): Promise<{
       }
     }
 
-    // 4. Transformar cada inscripto con sus datos contables, teléfonos y vínculos
-    const inscriptosProcesados: InscriptoAdminGeneral[] = inscriptosRaw.map((ins) => {
+    // 4. Transformar cada inscripto con sus datos contables, teléfonos, devolución y vínculos
+    const todosProcesados: InscriptoAdminGeneral[] = inscriptosRaw.map((ins) => {
       const pagos = pagosPorInscripto.get(ins.id) || [];
 
       // Pagos aprobados (impactan en recaudación y saldo)
-      const totalPagado = pagos
-        .filter((p) => p.estado === "APROBADO" || !p.estado)
-        .reduce((sum, p) => sum + (Number(p.monto) || 0), 0);
+      const totalPagado = calcularTotalAprobadoParticipante(pagos);
 
       // Pagos pendientes de revisión
       const montoPendienteRevision = pagos
@@ -176,13 +204,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
 
       const tarifa = resolverTarifaInscripto(ins);
       const saldoRestante = Math.max(0, tarifa - totalPagado);
-
-      let estadoPago: InscriptoAdminGeneral["estadoPago"] = "PENDIENTE";
-      if (totalPagado >= tarifa && tarifa > 0) {
-        estadoPago = "PAGADO";
-      } else if (totalPagado > 0) {
-        estadoPago = "PARCIAL";
-      }
+      const estadoPago = calcularEstadoPagoParticipante(totalPagado, tarifa);
 
       // Historial de teléfonos informados (ordenados temporalmente created_at desc)
       const historialTelefonos: TelefonoInformado[] = [];
@@ -232,6 +254,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
         totalPagado,
         saldoRestante,
         estadoPago,
+        devolucion: devolucionPorInscripto.get(ins.id) || null,
         montoPendienteRevision,
         ultimoTelefono,
         historialTelefonos,
@@ -240,7 +263,14 @@ export async function obtenerDatosAdminGeneral(): Promise<{
       };
     });
 
-    // 5. Cálculo de métricas agregadas globales y desglosadas
+    const inscriptosActivos = todosProcesados.filter((i) => !esInscriptoDadoDeBaja(i));
+    const inscriptosBaja = todosProcesados.filter((i) => esInscriptoDadoDeBaja(i));
+
+    const resumenContable = calcularResumenContableSeparado({ inscriptos: todosProcesados });
+
+    // 5. Cálculo de métricas agregadas globales y desglosadas:
+    //    - Conteos operativos, presupuesto y saldo: SOLO participantes activos.
+    //    - Movimientos históricos, devoluciones y neto retenido: TODOS (activos + bajas) del ámbito.
     const porDestino: Record<string, DesgloseMetricasCampamento> = {
       Junín: inicializarDesglose(),
       Regina: inicializarDesglose(),
@@ -251,9 +281,6 @@ export async function obtenerDatosAdminGeneral(): Promise<{
       porEtapa[`${e}`] = inicializarDesglose();
     }
 
-    let totalRecaudadoGlobal = 0;
-    let totalPresupuestadoGlobal = 0;
-    let totalSaldoPendienteGlobal = 0;
     let conteoPagados = 0;
     let conteoParciales = 0;
     let conteoPendientes = 0;
@@ -261,11 +288,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
     let conteoConPagosRevision = 0;
     let totalMontoRevision = 0;
 
-    for (const item of inscriptosProcesados) {
-      totalRecaudadoGlobal += item.totalPagado;
-      totalPresupuestadoGlobal += item.tarifa;
-      totalSaldoPendienteGlobal += item.saldoRestante;
-
+    for (const item of inscriptosActivos) {
       if (item.estadoPago === "PAGADO") conteoPagados++;
       else if (item.estadoPago === "PARCIAL") conteoParciales++;
       else conteoPendientes++;
@@ -276,23 +299,21 @@ export async function obtenerDatosAdminGeneral(): Promise<{
         totalMontoRevision += item.montoPendienteRevision;
       }
 
-      // Desglose por Destino
+      // Conteos operativos y presupuesto por Destino (solo activos)
       const dKey = item.destino === "Regina" ? "Regina" : "Junín";
       const dest = porDestino[dKey];
       dest.totalInscriptos++;
-      dest.totalRecaudado += item.totalPagado;
       dest.totalPresupuestado += item.tarifa;
       dest.totalSaldoPendiente += item.saldoRestante;
       if (item.estadoPago === "PAGADO") dest.conteoPagados++;
       else if (item.estadoPago === "PARCIAL") dest.conteoParciales++;
       else dest.conteoPendientes++;
 
-      // Desglose por Etapa (1 a 7)
+      // Conteos operativos y presupuesto por Etapa (solo activos)
       const numEtapa = normalizarEtapa(item.etapa);
       if (numEtapa && porEtapa[numEtapa]) {
         const et = porEtapa[numEtapa];
         et.totalInscriptos++;
-        et.totalRecaudado += item.totalPagado;
         et.totalPresupuestado += item.tarifa;
         et.totalSaldoPendiente += item.saldoRestante;
         if (item.estadoPago === "PAGADO") et.conteoPagados++;
@@ -301,48 +322,85 @@ export async function obtenerDatosAdminGeneral(): Promise<{
       }
     }
 
-    // Calcular porcentajes de cobranza
+    // Movimientos financieros históricos, devoluciones y neto retenido por Destino y Etapa (activos + bajas)
+    for (const item of todosProcesados) {
+      const esBaja = esInscriptoDadoDeBaja(item);
+      const pagado = Number(item.totalPagado) || 0;
+      const devRealizada =
+        item.devolucion?.estado === "REALIZADA" ? Number(item.devolucion.monto) || 0 : 0;
+      const devPendiente =
+        item.devolucion?.estado === "PENDIENTE" ? Number(item.devolucion.monto) || 0 : 0;
+      const devPendCount = item.devolucion?.estado === "PENDIENTE" ? 1 : 0;
+
+      const dKey = item.destino === "Regina" ? "Regina" : "Junín";
+      const dest = porDestino[dKey];
+      if (esBaja) dest.totalBajas++;
+      dest.totalCobradoHistorico += pagado;
+      dest.totalDevuelto += devRealizada;
+      dest.totalDevolucionesPendientes += devPendiente;
+      dest.devolucionesPendientesCount += devPendCount;
+
+      const numEtapa = normalizarEtapa(item.etapa);
+      if (numEtapa && porEtapa[numEtapa]) {
+        const et = porEtapa[numEtapa];
+        if (esBaja) et.totalBajas++;
+        et.totalCobradoHistorico += pagado;
+        et.totalDevuelto += devRealizada;
+        et.totalDevolucionesPendientes += devPendiente;
+        et.devolucionesPendientesCount += devPendCount;
+      }
+    }
+
+    // Calcular neto retenido y porcentajes de cobranza (cobranza sobre recaudado de activos vs presupuesto de activos)
     const calcPorcentaje = (rec: number, pres: number) =>
       pres > 0 ? Math.round((rec / pres) * 100) : 0;
 
-    const porcentajeCobranzaGlobal = calcPorcentaje(
-      totalRecaudadoGlobal,
-      totalPresupuestadoGlobal
-    );
-
     for (const dKey of Object.keys(porDestino)) {
-      porDestino[dKey].porcentajeCobranza = calcPorcentaje(
-        porDestino[dKey].totalRecaudado,
-        porDestino[dKey].totalPresupuestado
-      );
+      const d = porDestino[dKey];
+      d.totalRecaudadoNeto = Math.max(0, d.totalCobradoHistorico - d.totalDevuelto);
+      d.totalRecaudado = d.totalRecaudadoNeto;
+      const recaudadoActivosDest = inscriptosActivos
+        .filter((i) => (i.destino === "Regina" ? "Regina" : "Junín") === dKey)
+        .reduce((s, i) => s + i.totalPagado, 0);
+      d.porcentajeCobranza = calcPorcentaje(recaudadoActivosDest, d.totalPresupuestado);
     }
 
     for (const eKey of Object.keys(porEtapa)) {
-      porEtapa[eKey].porcentajeCobranza = calcPorcentaje(
-        porEtapa[eKey].totalRecaudado,
-        porEtapa[eKey].totalPresupuestado
-      );
+      const e = porEtapa[eKey];
+      e.totalRecaudadoNeto = Math.max(0, e.totalCobradoHistorico - e.totalDevuelto);
+      e.totalRecaudado = e.totalRecaudadoNeto;
+      const recaudadoActivosEt = inscriptosActivos
+        .filter((i) => normalizarEtapa(i.etapa) === eKey)
+        .reduce((s, i) => s + i.totalPagado, 0);
+      e.porcentajeCobranza = calcPorcentaje(recaudadoActivosEt, e.totalPresupuestado);
     }
 
     const metricas: MetricasAdminGeneral = {
-      totalInscriptos: inscriptosProcesados.length,
-      totalRecaudado: totalRecaudadoGlobal,
-      totalPresupuestado: totalPresupuestadoGlobal,
-      totalSaldoPendiente: totalSaldoPendienteGlobal,
-      porcentajeCobranza: porcentajeCobranzaGlobal,
+      totalInscriptos: resumenContable.totalActivos,
+      totalBajas: resumenContable.totalBajas,
+      totalRecaudado: resumenContable.totalRecaudadoNeto,
+      totalCobradoHistorico: resumenContable.totalCobradoHistorico,
+      totalDevuelto: resumenContable.totalDevuelto,
+      totalDevolucionesPendientes: resumenContable.totalDevolucionesPendientes,
+      totalRecaudadoNeto: resumenContable.totalRecaudadoNeto,
+      totalPresupuestado: resumenContable.totalPresupuestadoActivos,
+      totalSaldoPendiente: resumenContable.totalSaldoPendienteActivos,
+      porcentajeCobranza: resumenContable.porcentajeCobranzaActivos,
       conteoPagados,
       conteoParciales,
       conteoPendientes,
       conteoDificultad,
       conteoConPagosRevision,
       totalMontoRevision,
+      devolucionesPendientesCount: resumenContable.devolucionesPendientesCount,
       porDestino,
       porEtapa,
     };
 
     return {
       ok: true,
-      inscriptos: inscriptosProcesados,
+      inscriptos: inscriptosActivos,
+      inscriptosBaja,
       metricas,
     };
   } catch (err) {
@@ -386,6 +444,10 @@ export interface FiltrosExportacionCampamento {
   estadoPago?: string[]; // Los estados seleccionados se combinan con OR
   busqueda?: string;
   columnas?: ColumnaExportacionCampamento[];
+  /** Si se indican IDs explícitos (selección múltiple), se exportan exclusivamente esos inscriptos activos. */
+  inscriptoIds?: string[];
+  /** Enlace de galería privada (sin contraseña) para incluir en la columna "Comprobantes". */
+  galeriaUrl?: string;
 }
 
 export interface ExportarCampamentoResult {
@@ -410,50 +472,56 @@ export async function exportarCampamentoExcelAction(
       return { ok: false, error: dataRes.error || "No se pudieron obtener los datos." };
     }
 
+    // Solo inscriptos activos (las personas dadas de baja se excluyen de exportaciones activas)
     let inscriptos = dataRes.inscriptos;
 
-    // Aplicar filtros
-    if (filtros.destino && filtros.destino !== "TODOS") {
-      inscriptos = inscriptos.filter((i) => i.destino === filtros.destino);
-    }
-
-    if (filtros.etapa && filtros.etapa !== "TODAS") {
-      const numEtapa = normalizarEtapa(filtros.etapa);
-      if (numEtapa) {
-        inscriptos = inscriptos.filter((i) => normalizarEtapa(i.etapa) === numEtapa);
+    if (Array.isArray(filtros.inscriptoIds) && filtros.inscriptoIds.length > 0) {
+      const seleccionados = new Set(filtros.inscriptoIds);
+      inscriptos = inscriptos.filter((i) => seleccionados.has(i.id));
+    } else {
+      // Aplicar filtros cuando no se exporta una selección explícita
+      if (filtros.destino && filtros.destino !== "TODOS") {
+        inscriptos = inscriptos.filter((i) => i.destino === filtros.destino);
       }
-    }
 
-    if (filtros.rol && filtros.rol !== "TODOS") {
-      inscriptos = inscriptos.filter((i) => coincideFiltroRol(i.rol, filtros.rol));
-    }
+      if (filtros.etapa && filtros.etapa !== "TODAS") {
+        const numEtapa = normalizarEtapa(filtros.etapa);
+        if (numEtapa) {
+          inscriptos = inscriptos.filter((i) => normalizarEtapa(i.etapa) === numEtapa);
+        }
+      }
 
-    if (filtros.estadoPago && filtros.estadoPago.length > 0) {
-      const estadosSeleccionados = new Set(filtros.estadoPago);
-      inscriptos = inscriptos.filter((i) =>
-        (estadosSeleccionados.has("PAGADOS") && i.estadoPago === "PAGADO") ||
-        (estadosSeleccionados.has("PARCIALES") && i.estadoPago === "PARCIAL") ||
-        (estadosSeleccionados.has("PENDIENTES") && i.estadoPago === "PENDIENTE") ||
-        (estadosSeleccionados.has("DIFICULTAD") && i.dificultad_pago) ||
-        (estadosSeleccionados.has("REVISION") && i.montoPendienteRevision > 0) ||
-        (estadosSeleccionados.has("COMPARTIDO") && i.tieneComprobanteCompartido)
-      );
-    }
+      if (filtros.rol && filtros.rol !== "TODOS") {
+        inscriptos = inscriptos.filter((i) => coincideFiltroRol(i.rol, filtros.rol));
+      }
 
-    if (filtros.busqueda && filtros.busqueda.trim().length > 0) {
-      const q = filtros.busqueda.trim().toLowerCase();
-      const qDigits = q.replace(/\D/g, "");
-      inscriptos = inscriptos.filter((i) => {
-        const nom = `${i.nombre} ${i.apellido}`.toLowerCase();
-        const ape = `${i.apellido} ${i.nombre}`.toLowerCase();
-        const tel = i.ultimoTelefono?.telefono.replace(/\D/g, "") || "";
-        return (
-          nom.includes(q) ||
-          ape.includes(q) ||
-          (qDigits.length >= 1 && i.dni.replace(/\D/g, "").includes(qDigits)) ||
-          (qDigits.length >= 4 && tel.includes(qDigits))
+      if (filtros.estadoPago && filtros.estadoPago.length > 0) {
+        const estadosSeleccionados = new Set(filtros.estadoPago);
+        inscriptos = inscriptos.filter((i) =>
+          (estadosSeleccionados.has("PAGADOS") && i.estadoPago === "PAGADO") ||
+          (estadosSeleccionados.has("PARCIALES") && i.estadoPago === "PARCIAL") ||
+          (estadosSeleccionados.has("PENDIENTES") && i.estadoPago === "PENDIENTE") ||
+          (estadosSeleccionados.has("DIFICULTAD") && i.dificultad_pago) ||
+          (estadosSeleccionados.has("REVISION") && i.montoPendienteRevision > 0) ||
+          (estadosSeleccionados.has("COMPARTIDO") && i.tieneComprobanteCompartido)
         );
-      });
+      }
+
+      if (filtros.busqueda && filtros.busqueda.trim().length > 0) {
+        const q = filtros.busqueda.trim().toLowerCase();
+        const qDigits = q.replace(/\D/g, "");
+        inscriptos = inscriptos.filter((i) => {
+          const nom = `${i.nombre} ${i.apellido}`.toLowerCase();
+          const ape = `${i.apellido} ${i.nombre}`.toLowerCase();
+          const tel = i.ultimoTelefono?.telefono.replace(/\D/g, "") || "";
+          return (
+            nom.includes(q) ||
+            ape.includes(q) ||
+            (qDigits.length >= 1 && i.dni.replace(/\D/g, "").includes(qDigits)) ||
+            (qDigits.length >= 4 && tel.includes(qDigits))
+          );
+        });
+      }
     }
 
     if (inscriptos.length === 0) {
@@ -494,8 +562,29 @@ export async function exportarCampamentoExcelAction(
     if (columnas.length === 0) {
       return { ok: false, error: "Seleccioná al menos una columna para exportar." };
     }
-    const headers = columnas.map((columna) => definiciones[columna].header);
-    const rows = [headers, ...inscriptos.map((i) => columnas.map((columna) => definiciones[columna].value(i)))];
+    // Validar enlace de galería privada si se solicitó incluir columna "Comprobantes"
+    // Nunca incluye contraseña ni parámetros arbitrarios.
+    let galeriaUrlSegura: string | null = null;
+    if (typeof filtros.galeriaUrl === "string" && filtros.galeriaUrl.trim().length > 0) {
+      const candidate = filtros.galeriaUrl.trim();
+      if (/^(?:https?:\/\/[^\s?#]+)?\/campamento\/galeria\/[A-Za-z0-9_-]{24,64}$/.test(candidate)) {
+        galeriaUrlSegura = candidate;
+      } else {
+        return { ok: false, error: "El enlace de galería de comprobantes proporcionado no es válido." };
+      }
+    }
+
+    const headers = [
+      ...columnas.map((columna) => definiciones[columna].header),
+      ...(galeriaUrlSegura ? ["Comprobantes"] : []),
+    ];
+    const rows = [
+      headers,
+      ...inscriptos.map((i) => [
+        ...columnas.map((columna) => definiciones[columna].value(i)),
+        ...(galeriaUrlSegura ? [galeriaUrlSegura] : []),
+      ]),
+    ];
 
     const ws = XLSX.utils.aoa_to_sheet(rows);
 
@@ -510,7 +599,10 @@ export async function exportarCampamentoExcelAction(
     }
 
     // Configurar anchos sugeridos de columnas
-    ws["!cols"] = columnas.map((columna) => ({ wch: definiciones[columna].width }));
+    ws["!cols"] = [
+      ...columnas.map((columna) => ({ wch: definiciones[columna].width })),
+      ...(galeriaUrlSegura ? [{ wch: 52 }] : []),
+    ];
 
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, "Inscriptos Campamentos 2027");

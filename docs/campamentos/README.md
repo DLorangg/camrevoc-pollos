@@ -22,7 +22,8 @@ El módulo **Campamentos** centraliza la inscripción institucional, el reporte 
 | `/campamento/coordinacion` | Público / Login | Acceso por etapa mediante selección de nombre y PIN de seguridad. | [CoordinacionLoginForm.tsx](file:///mnt/HDD/proyectos/camrevoc-pollos/src/components/campamento/coordinacion/CoordinacionLoginForm.tsx) |
 | `/campamento/etapa/[etapa]` | Protegido (Cookie de etapa) | Dashboard de etapa: padrón, auditoría de pagos pendientes, rechazados y cambio de PIN. | [EtapaDashboard.tsx](file:///mnt/HDD/proyectos/camrevoc-pollos/src/components/campamento/coordinacion/EtapaDashboard.tsx) |
 | `/campamento/admin-general/login` | Público | Acceso administrativo con contraseña general para tesorería/coordinación general. | [AdminGeneralLoginForm.tsx](file:///mnt/HDD/proyectos/camrevoc-pollos/src/components/campamento/admin-general/AdminGeneralLoginForm.tsx) |
-| `/campamento/admin-general` | Protegido (Cookie HMAC) | Panel general consolidado de solo lectura: métricas globales, Junín y Regina, todas las etapas, fichas individuales y exportación a Excel. | [AdminGeneralDashboard.tsx](file:///mnt/HDD/proyectos/camrevoc-pollos/src/components/campamento/admin-general/AdminGeneralDashboard.tsx) |
+| `/campamento/admin-general` | Protegido (Cookie HMAC) | Panel general consolidado de solo lectura: métricas globales, Junín y Regina, todas las etapas, fichas individuales, selección múltiple, galerías privadas y exportación a Excel. | [AdminGeneralDashboard.tsx](file:///mnt/HDD/proyectos/camrevoc-pollos/src/components/campamento/admin-general/AdminGeneralDashboard.tsx) |
+| `/campamento/galeria/[slug]` | Protegido (Contraseña independiente + Cookie `HttpOnly`) | Galería privada de solo lectura con los comprobantes agrupados por participante para auditoría de la Casa. | [GaleriaViewer.tsx](file:///mnt/HDD/proyectos/camrevoc-pollos/src/components/campamento/galeria/GaleriaViewer.tsx) |
 
 ---
 
@@ -70,8 +71,11 @@ Ubicadas en [src/app/campamento/actions/](file:///mnt/HDD/proyectos/camrevoc-pol
   - `logoutAdminGeneral()`: Destruye la cookie de sesión general.
   - `verificarAdminGeneralSession()`: Verifica la cookie con `timingSafeEqual`.
 - **`admin-general-actions.ts`:**
-  - `obtenerDatosAdminGeneral()`: Consulta inscriptos y pagos de `camrevoc-campa`, calcula saldos, identifica el último teléfono informado, detecta comprobantes compartidos y computa métricas globales y por campamento/etapa.
-  - `exportarCampamentoExcelAction(filtros)`: Genera y descarga el archivo `.xlsx` estructurado por participante, con formato texto para DNI y orden alfabético.
+  - `obtenerDatosAdminGeneral()`: Consulta inscriptos activos y dados de baja, pagos y devoluciones de `camrevoc-campa`, calcula saldos, identifica el último teléfono informado, detecta comprobantes compartidos y computa métricas contables separadas (activos, bajas, cobrado histórico, devuelto y neto retenido).
+  - `exportarCampamentoExcelAction(filtros)`: Genera y descarga el archivo `.xlsx` estructurado por participante activo (excluyendo bajas), con perfiles configurables (`rendicion`, `administrativa`, `personalizada`), soporte de selección explícita (`inscriptoIds`) y columna opcional `Comprobantes` con enlace a galería privada (nunca contraseña).
+- **`galerias-privadas.ts`:**
+  - `crearGaleriaComprobantesAction`, `listarGaleriasComprobantesAction`, `revocarGaleriaComprobantesAction`: Gestión administrativa desde Admin General para generar galerías privadas independientes (slug sin PII + contraseña hasheada con `scrypt`), listar estado/participantes y revocar acceso inmediatamente.
+  - `autenticarGaleriaPrivadaAction`, `cerrarSesionGaleriaPrivadaAction`, `obtenerGaleriaPrivadaAutorizada`: Autenticación con rate limiting en PostgreSQL, sesión persistente `HttpOnly` vinculada a `slug` y `session_version`, y lectura de comprobantes agrupados por participante.
 
 ---
 

@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 import { verificarAdminGeneralSession } from "@/app/campamento/actions/admin-general-auth";
 import { obtenerDatosAdminGeneral } from "@/app/campamento/actions/admin-general-actions";
+import { listarGaleriasComprobantesAction } from "@/app/campamento/actions/galerias-privadas";
 import AdminGeneralDashboard from "@/components/campamento/admin-general/AdminGeneralDashboard";
 
 export const dynamic = "force-dynamic";
@@ -19,7 +20,12 @@ export default async function AdminGeneralPage() {
     redirect("/campamento/admin-general/login");
   }
 
-  const { ok, inscriptos, metricas, error } = await obtenerDatosAdminGeneral();
+  const [datosRes, galeriasRes] = await Promise.all([
+    obtenerDatosAdminGeneral(),
+    listarGaleriasComprobantesAction(),
+  ]);
+
+  const { ok, inscriptos, inscriptosBaja, metricas, error } = datosRes;
 
   if (!ok || !inscriptos || !metricas) {
     return (
@@ -36,5 +42,12 @@ export default async function AdminGeneralPage() {
     );
   }
 
-  return <AdminGeneralDashboard inscriptos={inscriptos} metricas={metricas} />;
+  return (
+    <AdminGeneralDashboard
+      inscriptos={inscriptos}
+      inscriptosBaja={inscriptosBaja || []}
+      metricas={metricas}
+      galerias={galeriasRes.galerias || []}
+    />
+  );
 }

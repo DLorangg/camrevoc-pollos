@@ -176,3 +176,53 @@ export function extraerPathComprobanteCampamento(
 
   return validarYNormalizarSegmentos(trimmed, false);
 }
+
+/**
+ * Extrae todas las referencias de comprobantes válidas de un registro de pago.
+ * Soporta tanto `comprobante_url` (string simple o JSON array serializado) como
+ * un eventual arreglo `comprobantes_urls`, devolviendo paths internos únicos y
+ * validados dentro del bucket `comprobantes-campa`.
+ */
+export function extraerPathsComprobantesDePago(
+  pago: { comprobante_url?: unknown; comprobantes_urls?: unknown },
+  expectedSupabaseUrl?: string | null,
+): string[] {
+  const rawCandidates: unknown[] = [];
+
+  if (Array.isArray(pago.comprobantes_urls)) {
+    rawCandidates.push(...pago.comprobantes_urls);
+  }
+
+  if (Array.isArray(pago.comprobante_url)) {
+    rawCandidates.push(...pago.comprobante_url);
+  } else if (typeof pago.comprobante_url === "string") {
+    const trimmed = pago.comprobante_url.trim();
+    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed)) {
+          rawCandidates.push(...parsed);
+        } else {
+          rawCandidates.push(trimmed);
+        }
+      } catch {
+        rawCandidates.push(trimmed);
+      }
+    } else if (trimmed.length > 0) {
+      rawCandidates.push(trimmed);
+    }
+  }
+
+  const seen = new Set<string>();
+  const paths: string[] = [];
+
+  for (const candidate of rawCandidates) {
+    const normalized = extraerPathComprobanteCampamento(candidate, expectedSupabaseUrl);
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      paths.push(normalized);
+    }
+  }
+
+  return paths;
+}

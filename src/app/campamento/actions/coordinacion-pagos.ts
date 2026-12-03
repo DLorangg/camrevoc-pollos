@@ -4,8 +4,16 @@ import { revalidatePath } from "next/cache";
 import { createCampamentoClient } from "@/lib/supabase/campamento";
 import { getCampaSession } from "./coordinacion-auth";
 import { COORDINADORES_POR_ETAPA } from "@/config/campamento-coordinadores";
+import {
+  calcularEstadoPagoParticipante,
+  calcularResumenContableSeparado,
+  calcularTotalAprobadoParticipante,
+  esInscriptoDadoDeBaja,
+} from "@/lib/campamento/contabilidad";
 import type {
+  DevolucionCampamento,
   InscriptoCampamento,
+  MedioDevolucion,
   PagoCampamento,
   InscriptoConPagos,
   MetricasEtapa,
@@ -16,11 +24,17 @@ import type {
 function crearMetricasVacias(): MetricasEtapa {
   return {
     totalInscriptos: 0,
+    totalBajas: 0,
     totalRecaudado: 0,
+    totalCobradoHistorico: 0,
+    totalDevuelto: 0,
+    totalDevolucionesPendientes: 0,
+    totalRecaudadoNeto: 0,
     totalPresupuestado: 0,
     porcentajeCobranza: 0,
     pagosPendientesCount: 0,
     pagosRechazadosCount: 0,
+    devolucionesPendientesCount: 0,
   };
 }
 
@@ -44,7 +58,10 @@ async function verificarInscriptoPerteneceAEtapa(
   supabase: ReturnType<typeof createCampamentoClient>,
   inscriptoIdRaw: unknown,
   etapaAutorizada: string,
-): Promise<{ ok: true; inscriptoId: string } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; inscriptoId: string; estadoInscripcion: "ACTIVO" | "BAJA" }
+  | { ok: false; error: string }
+> {
   if (typeof inscriptoIdRaw !== "string" || !inscriptoIdRaw.trim()) {
     return { ok: false, error: "Identificador de inscripto inválido." };
   }
@@ -52,7 +69,7 @@ async function verificarInscriptoPerteneceAEtapa(
 
   const { data: inscripto, error: inscriptoError } = await supabase
     .from("inscriptos")
-    .select("id, etapa")
+    .select("*")
     .eq("id", inscriptoId)
     .maybeSingle();
 
@@ -71,7 +88,10 @@ async function verificarInscriptoPerteneceAEtapa(
     };
   }
 
-  return { ok: true, inscriptoId: inscripto.id };
+  const estadoInscripcion =
+    (inscripto as InscriptoCampamento).estado_inscripcion === "BAJA" ? "BAJA" : "ACTIVO";
+
+  return { ok: true, inscriptoId: inscripto.id, estadoInscripcion };
 }
 
 /**
@@ -82,7 +102,10 @@ async function verificarPagoPerteneceAEtapa(
   supabase: ReturnType<typeof createCampamentoClient>,
   pagoIdRaw: unknown,
   etapaAutorizada: string,
-): Promise<{ ok: true; pagoId: string; inscriptoId: string } | { ok: false; error: string }> {
+): Promise<
+  | { ok: true; pagoId: string; inscriptoId: string; estadoInscripcion: "ACTIVO" | "BAJA" }
+  | { ok: false; error: string }
+> {
   if (typeof pagoIdRaw !== "string" || !pagoIdRaw.trim()) {
     return { ok: false, error: "Identificador de pago inválido." };
   }
@@ -114,7 +137,12 @@ async function verificarPagoPerteneceAEtapa(
     };
   }
 
-  return { ok: true, pagoId: pago.id, inscriptoId: checkInscripto.inscriptoId };
+  return {
+    ok: true,
+    pagoId: pago.id,
+    inscriptoId: checkInscripto.inscriptoId,
+    estadoInscripcion: checkInscripto.estadoInscripcion,
+  };
 }
 
 /**
@@ -124,6 +152,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
   ok: boolean;
   error?: string;
   inscriptos: InscriptoConPagos[];
+  inscriptosBaja: InscriptoConPagos[];
   pagosPendientes: PagoPendienteRevision[];
   pagosRechazados: PagoRechazadoRevision[];
   metricas: MetricasEtapa;
@@ -136,6 +165,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       ok: false,
       error: "Etapa no válida.",
       inscriptos: [],
+      inscriptosBaja: [],
       pagosPendientes: [],
       pagosRechazados: [],
       metricas: crearMetricasVacias(),
@@ -149,6 +179,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       ok: false,
       error: "Sesión no válida o expirada. Por favor iniciá sesión nuevamente.",
       inscriptos: [],
+      inscriptosBaja: [],
       pagosPendientes: [],
       pagosRechazados: [],
       metricas: crearMetricasVacias(),
@@ -162,6 +193,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       ok: false,
       error: "No tenés permisos para consultar los inscriptos de otra etapa.",
       inscriptos: [],
+      inscriptosBaja: [],
       pagosPendientes: [],
       pagosRechazados: [],
       metricas: crearMetricasVacias(),
@@ -185,6 +217,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       ok: false,
       error: "Error al consultar la base de datos de inscriptos.",
       inscriptos: [],
+      inscriptosBaja: [],
       pagosPendientes: [],
       pagosRechazados: [],
       metricas: crearMetricasVacias(),
@@ -200,6 +233,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
     return {
       ok: true,
       inscriptos: [],
+      inscriptosBaja: [],
       pagosPendientes: [],
       pagosRechazados: [],
       metricas: crearMetricasVacias(),
@@ -213,20 +247,38 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
     inscriptosMap.set(ins.id, ins);
   }
 
-  // Traer pagos asociados a estos inscriptos
-  const { data: pagosRaw, error: pagosError } = await supabase
-    .from("pagos")
-    .select("*")
-    .in("inscripto_id", inscriptoIds)
-    .order("created_at", { ascending: false });
+  // Traer pagos y devoluciones asociados a estos inscriptos en paralelo
+  const [pagosRes, devolucionesRes] = await Promise.all([
+    supabase
+      .from("pagos")
+      .select("*")
+      .in("inscripto_id", inscriptoIds)
+      .order("created_at", { ascending: false }),
+    supabase
+      .from("devoluciones")
+      .select("*")
+      .in("inscripto_id", inscriptoIds)
+      .order("created_at", { ascending: false }),
+  ]);
 
-  if (pagosError) {
+  if (pagosRes.error) {
     console.warn("[getInscriptosEtapa] Advertencia al obtener pagos de la etapa.");
   }
+  if (devolucionesRes.error) {
+    console.warn("[getInscriptosEtapa] Advertencia al obtener devoluciones de la etapa.");
+  }
 
-  const pagosList = (pagosRaw || []) as PagoCampamento[];
+  const pagosList = (pagosRes.data || []) as PagoCampamento[];
+  const devolucionesList = (devolucionesRes.data || []) as DevolucionCampamento[];
 
-  // Mapear pagos por inscripto_id y separar pendientes y rechazados
+  const devolucionPorInscripto = new Map<string, DevolucionCampamento>();
+  for (const dev of devolucionesList) {
+    if (!devolucionPorInscripto.has(dev.inscripto_id)) {
+      devolucionPorInscripto.set(dev.inscripto_id, dev);
+    }
+  }
+
+  // Mapear pagos por inscripto_id y separar pendientes y rechazados (solo de activos)
   const pagosPorInscripto = new Map<string, PagoCampamento[]>();
   const pagosPendientes: PagoPendienteRevision[] = [];
   const pagosRechazados: PagoRechazadoRevision[] = [];
@@ -236,60 +288,42 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
     arr.push(pago);
     pagosPorInscripto.set(pago.inscripto_id, arr);
 
-    // Si el estado es PENDIENTE (subido por familia pendiente de revisión)
+    const ins = inscriptosMap.get(pago.inscripto_id);
+    if (!ins || esInscriptoDadoDeBaja(ins)) {
+      continue;
+    }
+
     if (pago.estado === "PENDIENTE") {
-      const ins = inscriptosMap.get(pago.inscripto_id);
-      if (ins) {
-        pagosPendientes.push({
-          ...pago,
-          inscripto: {
-            id: ins.id,
-            nombre: ins.nombre,
-            apellido: ins.apellido,
-            dni: ins.dni,
-            etapa: ins.etapa,
-          },
-        });
-      }
+      pagosPendientes.push({
+        ...pago,
+        inscripto: {
+          id: ins.id,
+          nombre: ins.nombre,
+          apellido: ins.apellido,
+          dni: ins.dni,
+          etapa: ins.etapa,
+        },
+      });
     } else if (pago.estado === "RECHAZADO") {
-      const ins = inscriptosMap.get(pago.inscripto_id);
-      if (ins) {
-        pagosRechazados.push({
-          ...pago,
-          inscripto: {
-            id: ins.id,
-            nombre: ins.nombre,
-            apellido: ins.apellido,
-            dni: ins.dni,
-            etapa: ins.etapa,
-          },
-        });
-      }
+      pagosRechazados.push({
+        ...pago,
+        inscripto: {
+          id: ins.id,
+          nombre: ins.nombre,
+          apellido: ins.apellido,
+          dni: ins.dni,
+          etapa: ins.etapa,
+        },
+      });
     }
   }
 
-  let totalRecaudado = 0;
-  let totalPresupuestado = 0;
-
-  const inscriptosConPagos: InscriptoConPagos[] = inscriptosList.map((inscripto) => {
+  const todosConPagos: InscriptoConPagos[] = inscriptosList.map((inscripto) => {
     const pagos = pagosPorInscripto.get(inscripto.id) || [];
-    // Solo computan en recaudado y saldo los pagos que NO estén rechazados ni pendientes (es decir APROBADO o sin estado)
-    const pagadoAprobado = pagos
-      .filter((p) => p.estado === "APROBADO" || !p.estado)
-      .reduce((acc, p) => acc + (Number(p.monto) || 0), 0);
-
+    const pagadoAprobado = calcularTotalAprobadoParticipante(pagos);
     const tarifa = inscripto.tarifa || etapaConfig?.tarifa || 0;
     const saldo = Math.max(0, tarifa - pagadoAprobado);
-
-    let estadoPago: InscriptoConPagos["estadoPago"] = "PENDIENTE";
-    if (pagadoAprobado >= tarifa && tarifa > 0) {
-      estadoPago = "PAGADO";
-    } else if (pagadoAprobado > 0) {
-      estadoPago = "PARCIAL";
-    }
-
-    totalRecaudado += pagadoAprobado;
-    totalPresupuestado += tarifa;
+    const estadoPago = calcularEstadoPagoParticipante(pagadoAprobado, tarifa);
 
     return {
       ...inscripto,
@@ -297,26 +331,34 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       totalPagado: pagadoAprobado,
       saldoRestante: saldo,
       estadoPago,
+      devolucion: devolucionPorInscripto.get(inscripto.id) || null,
     };
   });
 
-  const porcentajeCobranza =
-    totalPresupuestado > 0
-      ? Math.round((totalRecaudado / totalPresupuestado) * 100)
-      : 0;
+  const inscriptosActivos = todosConPagos.filter((i) => !esInscriptoDadoDeBaja(i));
+  const inscriptosBaja = todosConPagos.filter((i) => esInscriptoDadoDeBaja(i));
+
+  const resumen = calcularResumenContableSeparado({ inscriptos: todosConPagos });
 
   return {
     ok: true,
-    inscriptos: inscriptosConPagos,
+    inscriptos: inscriptosActivos,
+    inscriptosBaja,
     pagosPendientes,
     pagosRechazados,
     metricas: {
-      totalInscriptos: inscriptosConPagos.length,
-      totalRecaudado,
-      totalPresupuestado,
-      porcentajeCobranza,
+      totalInscriptos: resumen.totalActivos,
+      totalBajas: resumen.totalBajas,
+      totalRecaudado: resumen.totalRecaudadoNeto,
+      totalCobradoHistorico: resumen.totalCobradoHistorico,
+      totalDevuelto: resumen.totalDevuelto,
+      totalDevolucionesPendientes: resumen.totalDevolucionesPendientes,
+      totalRecaudadoNeto: resumen.totalRecaudadoNeto,
+      totalPresupuestado: resumen.totalPresupuestadoActivos,
+      porcentajeCobranza: resumen.porcentajeCobranzaActivos,
       pagosPendientesCount: pagosPendientes.length,
       pagosRechazadosCount: pagosRechazados.length,
+      devolucionesPendientesCount: resumen.devolucionesPendientesCount,
     },
     etapaConfig,
   };
@@ -366,6 +408,12 @@ export async function registrarPagoCampamento(
   );
   if (!checkInscripto.ok) {
     return { ok: false, error: checkInscripto.error };
+  }
+  if (checkInscripto.estadoInscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "No se pueden registrar pagos para un participante dado de baja.",
+    };
   }
 
   const inscriptoId = checkInscripto.inscriptoId;
@@ -491,6 +539,12 @@ export async function actualizarPagoCampamento(
   if (!checkPago.ok) {
     return { ok: false, error: checkPago.error };
   }
+  if (checkPago.estadoInscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "No se pueden modificar pagos históricos de un participante dado de baja.",
+    };
+  }
 
   const updateData: Record<string, unknown> = {
     es_efectivo: esEfectivo,
@@ -538,12 +592,9 @@ export async function aprobarPagoCampamento(
     return { ok: false, error: "No tenés permisos para aprobar pagos de otra etapa." };
   }
 
-  const updateData: Record<string, unknown> = {
-    estado: "APROBADO",
-    verificado_por: session.coordinador,
-    verificado_at: new Date().toISOString(),
-    motivo_rechazo: null,
-  };
+  let esEfectivoParam: boolean | null = null;
+  let recibidoPorParam: string | null = null;
+  let observacionesParam: string | null = null;
 
   if (datosPago) {
     if (datosPago.es_efectivo !== undefined) {
@@ -552,14 +603,14 @@ export async function aprobarPagoCampamento(
       if (esEfectivo && !recibidoPor) {
         return { ok: false, error: "Para pagos en efectivo, debés indicar quién recibió el dinero." };
       }
-      updateData.es_efectivo = esEfectivo;
-      updateData.recibido_por = recibidoPor;
+      esEfectivoParam = esEfectivo;
+      recibidoPorParam = recibidoPor;
     }
 
     if (datosPago.observaciones !== undefined) {
       const obsTrimmed = datosPago.observaciones?.trim();
       if (obsTrimmed && obsTrimmed.length > 0) {
-        updateData.observaciones = obsTrimmed;
+        observacionesParam = obsTrimmed;
       }
     }
   }
@@ -571,17 +622,33 @@ export async function aprobarPagoCampamento(
   if (!checkPago.ok) {
     return { ok: false, error: checkPago.error };
   }
+  if (checkPago.estadoInscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "No se pueden aprobar pagos de un participante dado de baja.",
+    };
+  }
 
-  const { data: updatedPago, error } = await supabase
-    .from("pagos")
-    .update(updateData)
-    .eq("id", checkPago.pagoId)
-    .eq("inscripto_id", checkPago.inscriptoId)
-    .select("id")
-    .maybeSingle();
+  // Ejecutar aprobación atómica en PostgreSQL serializada con `campa_dar_de_baja_inscripto`
+  const { data: rpcData, error: rpcError } = await supabase.rpc("campa_aprobar_pago_campamento", {
+    p_pago_id: checkPago.pagoId,
+    p_etapa_esperada: etapaAutorizada,
+    p_coordinador: session.coordinador,
+    p_es_efectivo: esEfectivoParam,
+    p_recibido_por: recibidoPorParam,
+    p_observaciones: observacionesParam,
+  });
 
-  if (error || !updatedPago?.id) {
-    console.error("[aprobarPagoCampamento] Error o registro no encontrado al aprobar pago.");
+  if (rpcError) {
+    console.error("[aprobarPagoCampamento] Error ejecutando RPC de aprobación de pago.");
+    return { ok: false, error: "No se pudo aprobar el pago solicitado." };
+  }
+
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (!row || !row.ok) {
+    if (row?.error_code === "INSCRIPTO_BAJA") {
+      return { ok: false, error: "No se pueden aprobar pagos de un participante dado de baja." };
+    }
     return { ok: false, error: "No se pudo aprobar el pago solicitado." };
   }
 
@@ -615,6 +682,12 @@ export async function observarPagoCampamento(
   if (!checkPago.ok) {
     return { ok: false, error: checkPago.error };
   }
+  if (checkPago.estadoInscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "No se pueden observar ni modificar pagos históricos de un participante dado de baja.",
+    };
+  }
 
   const motivoLimpio = typeof motivo === "string" ? motivo.trim() : "";
 
@@ -638,5 +711,187 @@ export async function observarPagoCampamento(
 
   revalidatePath(`/campamento/etapa/${etapaAutorizada}`);
   return { ok: true };
+}
+
+/**
+ * Server Action exclusiva del panel de coordinación por etapa para dar de baja
+ * administrativamente a un participante sin eliminarlo físicamente ni borrar
+ * sus pagos ni comprobantes históricos.
+ *
+ * - Si no tiene pagos aprobados: registra solo la baja administrativa (sin movimiento contable).
+ * - Si tiene pagos aprobados: registra la baja y crea una devolución en estado PENDIENTE.
+ */
+export async function darDeBajaInscriptoEtapa(
+  inscriptoIdRaw: string,
+  etapaNum: string,
+  opciones?: { motivo?: string | null; medioDevolucion?: MedioDevolucion },
+): Promise<{
+  ok: boolean;
+  error?: string;
+  devolucionId?: string | null;
+  montoDevolucion?: number;
+}> {
+  const session = await getCampaSession();
+  const etapaAutorizada = session ? validarEtapaParam(session.etapaNum) : null;
+  if (!session || !etapaAutorizada) {
+    return { ok: false, error: "Sesión no válida o expirada. Por favor iniciá sesión nuevamente." };
+  }
+
+  const etapaSolicitada = validarEtapaParam(etapaNum);
+  if (!etapaSolicitada || etapaSolicitada !== etapaAutorizada) {
+    return { ok: false, error: "No tenés permisos para dar de baja participantes de otra etapa." };
+  }
+
+  const supabase = createCampamentoClient();
+
+  const checkInscripto = await verificarInscriptoPerteneceAEtapa(
+    supabase,
+    inscriptoIdRaw,
+    etapaAutorizada,
+  );
+  if (!checkInscripto.ok) {
+    return { ok: false, error: checkInscripto.error };
+  }
+  if (checkInscripto.estadoInscripcion === "BAJA") {
+    return { ok: false, error: "Este participante ya fue dado de baja previamente." };
+  }
+
+  const motivo =
+    typeof opciones?.motivo === "string" && opciones.motivo.trim().length > 0
+      ? opciones.motivo.trim().slice(0, 500)
+      : null;
+
+  const medioDevolucion: MedioDevolucion =
+    opciones?.medioDevolucion === "TRANSFERENCIA" || opciones?.medioDevolucion === "OTRO"
+      ? opciones.medioDevolucion
+      : "EFECTIVO";
+
+  const { data: rpcData, error: rpcError } = await supabase.rpc("campa_dar_de_baja_inscripto", {
+    p_inscripto_id: checkInscripto.inscriptoId,
+    p_coordinador: session.coordinador,
+    p_motivo: motivo,
+    p_medio_devolucion: medioDevolucion,
+    p_etapa_esperada: etapaAutorizada,
+  });
+
+  if (rpcError) {
+    console.error("[darDeBajaInscriptoEtapa] Error ejecutando RPC de baja administrativa.");
+    return {
+      ok: false,
+      error:
+        "No se pudo registrar la baja administrativa. Verificá que la migración de bajas y devoluciones esté aplicada.",
+    };
+  }
+
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (!row || !row.ok) {
+    if (row?.error_code === "ALREADY_BAJA") {
+      return { ok: false, error: "Este participante ya fue dado de baja previamente." };
+    }
+    return { ok: false, error: "No se pudo completar la baja administrativa." };
+  }
+
+  revalidatePath(`/campamento/etapa/${etapaAutorizada}`);
+  revalidatePath("/campamento/admin-general");
+
+  return {
+    ok: true,
+    devolucionId: row.devolucion_id || null,
+    montoDevolucion: Number(row.monto_devolucion) || 0,
+  };
+}
+
+/**
+ * Server Action exclusiva del panel de coordinación por etapa para confirmar
+ * una devolución pendiente como REALIZADA (una única vez, atómica en DB).
+ *
+ * Mantiene intactos el pago original y todos sus comprobantes.
+ */
+export async function confirmarDevolucionEtapa(
+  devolucionIdRaw: string,
+  etapaNum: string,
+  opciones?: { observaciones?: string | null },
+): Promise<{
+  ok: boolean;
+  error?: string;
+  monto?: number;
+  confirmadoAt?: string | null;
+}> {
+  const session = await getCampaSession();
+  const etapaAutorizada = session ? validarEtapaParam(session.etapaNum) : null;
+  if (!session || !etapaAutorizada) {
+    return { ok: false, error: "Sesión no válida o expirada. Por favor iniciá sesión nuevamente." };
+  }
+
+  const etapaSolicitada = validarEtapaParam(etapaNum);
+  if (!etapaSolicitada || etapaSolicitada !== etapaAutorizada) {
+    return { ok: false, error: "No tenés permisos para confirmar devoluciones de otra etapa." };
+  }
+
+  if (typeof devolucionIdRaw !== "string" || !devolucionIdRaw.trim()) {
+    return { ok: false, error: "Identificador de devolución inválido." };
+  }
+  const devolucionId = devolucionIdRaw.trim();
+
+  const supabase = createCampamentoClient();
+
+  const { data: devRow, error: devError } = await supabase
+    .from("devoluciones")
+    .select("id, inscripto_id, estado")
+    .eq("id", devolucionId)
+    .maybeSingle();
+
+  if (devError || !devRow || !devRow.inscripto_id) {
+    return { ok: false, error: "No se pudo localizar la devolución solicitada." };
+  }
+
+  const checkInscripto = await verificarInscriptoPerteneceAEtapa(
+    supabase,
+    devRow.inscripto_id,
+    etapaAutorizada,
+  );
+  if (!checkInscripto.ok) {
+    return { ok: false, error: "No tenés permisos para confirmar esta devolución." };
+  }
+
+  if (devRow.estado === "REALIZADA") {
+    return { ok: false, error: "Esta devolución ya fue marcada como realizada anteriormente." };
+  }
+
+  const observaciones =
+    typeof opciones?.observaciones === "string" && opciones.observaciones.trim().length > 0
+      ? opciones.observaciones.trim().slice(0, 500)
+      : null;
+
+  const { data: rpcData, error: rpcError } = await supabase.rpc("campa_confirmar_devolucion", {
+    p_devolucion_id: devolucionId,
+    p_coordinador: session.coordinador,
+    p_observaciones: observaciones,
+  });
+
+  if (rpcError) {
+    console.error("[confirmarDevolucionEtapa] Error ejecutando RPC de confirmación de devolución.");
+    return {
+      ok: false,
+      error: "No se pudo confirmar la devolución. Intentá nuevamente.",
+    };
+  }
+
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (!row || !row.ok) {
+    if (row?.error_code === "ALREADY_CONFIRMED") {
+      return { ok: false, error: "Esta devolución ya fue marcada como realizada anteriormente." };
+    }
+    return { ok: false, error: "No se pudo confirmar la devolución solicitada." };
+  }
+
+  revalidatePath(`/campamento/etapa/${etapaAutorizada}`);
+  revalidatePath("/campamento/admin-general");
+
+  return {
+    ok: true,
+    monto: Number(row.monto) || 0,
+    confirmadoAt: row.confirmado_at || null,
+  };
 }
 
