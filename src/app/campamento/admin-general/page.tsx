@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { verificarAdminGeneralSession } from "@/app/campamento/actions/admin-general-auth";
 import { obtenerDatosAdminGeneral } from "@/app/campamento/actions/admin-general-actions";
 import { listarGaleriasComprobantesAction } from "@/app/campamento/actions/galerias-privadas";
+import { obtenerSaldosAdminGeneralAction } from "@/app/campamento/actions/saldos-actions";
 import AdminGeneralDashboard from "@/components/campamento/admin-general/AdminGeneralDashboard";
 
 export const dynamic = "force-dynamic";
@@ -20,9 +21,10 @@ export default async function AdminGeneralPage() {
     redirect("/campamento/admin-general/login");
   }
 
-  const [datosRes, galeriasRes] = await Promise.all([
+  const [datosRes, galeriasRes, saldosRes] = await Promise.all([
     obtenerDatosAdminGeneral(),
     listarGaleriasComprobantesAction(),
+    obtenerSaldosAdminGeneralAction(),
   ]);
 
   const { ok, inscriptos, inscriptosBaja, metricas, error } = datosRes;
@@ -48,6 +50,9 @@ export default async function AdminGeneralPage() {
       inscriptosBaja={inscriptosBaja || []}
       metricas={metricas}
       galerias={galeriasRes.galerias || []}
+      saldosResumenes={saldosRes.resumenes || []}
+      saldosTotales={saldosRes.totalesGlobales}
+      saldosMigracionPendiente={Boolean(saldosRes.migracionPendiente)}
     />
   );
 }

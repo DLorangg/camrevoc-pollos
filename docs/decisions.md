@@ -190,6 +190,16 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
   5. La exportación Excel conserva sus 3 perfiles (`rendicion`, `administrativa`, `personalizada`) y permite agregar la columna `Comprobantes` con el enlace de la galería (jamás la contraseña).
 - **Estado Actual:** Implementado en código; migración [`docs/sql/2026-campamento-galerias-privadas.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-galerias-privadas.sql) pendiente de ejecución manual en `camrevoc-campa`.
 
+### ADR-23: Identidad Canónica (`personas`), Libro Mayor Inmutable de Saldos a Favor e Importador Idempotente de Ravioles
+- **Categoría:** Arquitectura / Contabilidad / Seguridad / Transversal (`camrevoc-campa`).
+- **Contexto:** CAMREVOC necesita gestionar saldos a favor individuales asociados a cada persona (empezando por las ganancias individuales de la venta de ravioles, y escalable a devoluciones, campamentos, buzos u otras actividades) sin acoplar la identidad económica a una inscripción puntual de Campamentos 2027 ni crear un tercer proyecto de Supabase.
+- **Decisión:**
+  1. **Ubicación e Identidad:** Se introduce la tabla canónica `public.personas` (clave única por DNI normalizado de 7 a 9 dígitos) en `camrevoc-campa` y una columna retrocompatible `inscriptos.persona_id` (`ON DELETE RESTRICT`). Así, cualquier persona puede tener saldo a favor aunque no tenga inscripción activa en Campamentos 2027. El backfill excluye DNIs ambiguos o malformados (los deja en `NULL` sin vincular arbitrariamente) y el trigger `trg_inscriptos_sync_persona` jamás sobrescribe datos personales existentes.
+  2. **Libro Mayor Inmutable:** Se crea `public.saldos_movimientos` como registro append-only (`CREDITO` / `DEBITO` en pesos enteros `BIGINT > 0`). El saldo disponible nunca se almacena como campo mutable: se calcula siempre como `SUM(CREDITO) - SUM(DEBITO)`. Se bloquea físicamente `UPDATE` y `DELETE` mediante privilegios mínimos y trigger `trg_saldos_movimientos_immutable`.
+  3. **Atomicidad, Concurrencia y Reversiones:** Todas las escrituras pasan por 3 RPCs `SECURITY DEFINER` (`search_path = pg_catalog`, `GRANT EXECUTE` solo a `service_role`) con bloqueo `FOR UPDATE` sobre `personas` para impedir saldos negativos bajo concurrencia, idempotencia por `idempotency_key` y reversiones exclusivamente compensatorias (únicas y auditables).
+  4. **Importador de Ravioles sin Auto-Acreditación:** Desde Admin General (`/campamento/admin-general`), el importador analiza el CSV en servidor tomando exclusivamente la columna `Ganacia para c/u`, clasifica cada fila (`COINCIDENCIA_EXACTA`, `COINCIDENCIA_DUDOSA`, `PERSONA_NO_ENCONTRADA`, `DNI_DUPLICADO`, `REGISTRO_INCOMPLETO_O_INVALIDO`), no crea personas automáticamente ni resuelve ambigüedades por su cuenta, exige confirmación administrativa explícita y es idempotente ante re-importaciones. Los archivos CSV con datos personales permanecen localmente en `private-data/` (excluido de Git).
+- **Estado Actual:** Implementado y validado (unitarias + PostgreSQL 16.6 real local); migración [`docs/sql/2026-campamento-saldos-favor.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-saldos-favor.sql) pendiente de ejecución manual en `camrevoc-campa`.
+
 ---
 
 ## 4. Matriz de Estado de Decisiones
@@ -217,3 +227,4 @@ Este documento registra las decisiones fundamentales de arquitectura, reglas de 
 | ADR-20 | Evaluación de privacidad por DNI y contramedidas Fase 2 | Campamentos | Implementado en código local (scripts SQL pendientes de ejecución) |
 | ADR-21 | Bajas administrativas lógicas y devoluciones independientes | Campamentos | Implementado en código (migración SQL pendiente de ejecución manual) |
 | ADR-22 | Galerías privadas de comprobantes con contraseña independiente y revocación | Campamentos | Implementado en código (migración SQL pendiente de ejecución manual) |
+| ADR-23 | Identidad canónica (`personas`), libro mayor inmutable de saldos a favor e importador de ravioles | Transversal / Campamentos | Implementado en código (migración SQL pendiente de ejecución manual) |

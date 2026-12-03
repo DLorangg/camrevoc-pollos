@@ -11,12 +11,15 @@ import {
   XCircle,
   Users,
 } from "lucide-react";
-import type { InscriptoAdminGeneral } from "@/types/campamento";
+import type { InscriptoAdminGeneral, ResumenSaldoPersona } from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
 import VerComprobanteButton from "@/components/campamento/VerComprobanteButton";
+import SaldoPersonaPanel from "./SaldoPersonaPanel";
 
 interface FichaInscriptoModalProps {
   inscripto: InscriptoAdminGeneral | null;
+  saldoResumen?: ResumenSaldoPersona | null;
+  saldosMigracionPendiente?: boolean;
   onClose: () => void;
   onSelectOtroInscripto?: (inscriptoId: string) => void;
 }
@@ -29,6 +32,8 @@ const fmtFecha = new Intl.DateTimeFormat("es-AR", {
 
 export default function FichaInscriptoModal({
   inscripto,
+  saldoResumen = null,
+  saldosMigracionPendiente = false,
   onClose,
   onSelectOtroInscripto,
 }: FichaInscriptoModalProps) {
@@ -381,6 +386,14 @@ export default function FichaInscriptoModal({
                 })}
               </div>
             )}
+          </section>
+
+          {/* Saldo a Favor e Historial de Movimientos */}
+          <section className="space-y-3 border-t border-slate-200 pt-5">
+            <SaldoPersonaPanel
+              resumen={saldoResumen}
+              migracionPendiente={saldosMigracionPendiente}
+            />
           </section>
         </div>
 

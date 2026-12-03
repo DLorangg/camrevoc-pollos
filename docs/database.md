@@ -264,6 +264,16 @@ Persistencia de galerías privadas de comprobantes compartibles con la Casa medi
 - `galeria_inscriptos`: `galeria_id`, `inscripto_id` (`ON DELETE RESTRICT`), `orden`.
 - `galeria_comprobantes_items`: `id` (opaco expuesto al visor), `galeria_id`, `inscripto_id`, `pago_id` (`ON DELETE RESTRICT`), `storage_path` (path relativo validado; jamás URL firmada), `monto`, `fecha_pago`, `estado_pago`, `es_efectivo`, `orden`, `UNIQUE (galeria_id, inscripto_id, storage_path)`.
 
+#### 9. `personas` y `saldos_movimientos` (Identidad Canónica y Saldos a Favor)
+Modelo económico transversal desacoplado de las inscripciones a un campamento puntual. **Requiere ejecución manual** de [`docs/sql/2026-campamento-saldos-favor.sql`](file:///mnt/HDD/proyectos/camrevoc-pollos/docs/sql/2026-campamento-saldos-favor.sql). Ambas tablas tienen RLS + `FORCE ROW LEVEL SECURITY` y `REVOKE ALL` para `PUBLIC`, `anon` y `authenticated`:
+- `personas`: `id`, `created_at`, `updated_at`, `dni` (`UNIQUE`, `CHECK (dni ~ '^[0-9]{7,9}$')`), `apellido`, `nombre`, `etapa_referencia`. `service_role` posee `SELECT, INSERT, UPDATE` (sin `DELETE`).
+- Vinculación retrocompatible con `inscriptos`: columna nullable `inscriptos.persona_id` (`REFERENCES personas(id) ON DELETE RESTRICT`). El backfill solo vincula DNIs con formato válido y sin ambigüedad (`HAVING count(*) = 1` sobre DNI normalizado), dejando cualquier DNI ambiguo o malformado con `persona_id = NULL` para revisión humana. El trigger `trg_inscriptos_sync_persona` (`BEFORE INSERT OR UPDATE OF dni`) vincula futuras inscripciones sin sobrescribir jamás datos personales de una persona ya existente.
+- `saldos_movimientos` (libro mayor inmutable): `id`, `created_at`, `persona_id` (`ON DELETE RESTRICT`), `tipo` (`'CREDITO' | 'DEBITO'`), `importe` (`BIGINT > 0`), `concepto`, `categoria` (`'VENTA_RAVIOLES' | 'CAMPAMENTO' | 'DEVOLUCION' | 'BUZOS' | 'OTRO'`), `responsable`, `referencia_origen`, `reversion_de_id` (`REFERENCES saldos_movimientos(id) ON DELETE RESTRICT`, índice único parcial), `idempotency_key` (`UNIQUE`), `metadata` (`JSONB`). `service_role` posee **únicamente `SELECT, INSERT`** (sin `UPDATE` ni `DELETE`), reforzado por el trigger `trg_saldos_movimientos_immutable` que bloquea `UPDATE`/`DELETE` incluso para superusuarios.
+- RPCs atómicas (`SECURITY DEFINER`, `SET search_path = pg_catalog`, `OWNER TO postgres`, `GRANT EXECUTE` exclusivo a `service_role`):
+  - `public.campa_registrar_movimiento_saldo`: bloquea `personas FOR UPDATE`, valida idempotencia y rechaza débitos mayores al saldo disponible (`SUM(CREDITO) - SUM(DEBITO)`).
+  - `public.campa_revertir_movimiento_saldo`: genera exactamente un movimiento compensatorio inverso con trazabilidad (`reversion_de_id`, `metadata`), bloquea doble reversión (`ALREADY_REVERSED`), impide revertir una reversión (`CANNOT_REVERT_REVERSAL`) y exige saldo suficiente si revierte un crédito.
+  - `public.campa_importar_lote_saldos`: importa lotes de créditos en una transacción atómica (rollback completo ante cualquier error) con idempotencia por `idempotency_key`.
+
 ---
 
 ## 3. Discrepancias Detectadas vs. `docs/campamento-schema.sql`

@@ -76,6 +76,10 @@ Ubicadas en [src/app/campamento/actions/](file:///mnt/HDD/proyectos/camrevoc-pol
 - **`galerias-privadas.ts`:**
   - `crearGaleriaComprobantesAction`, `listarGaleriasComprobantesAction`, `revocarGaleriaComprobantesAction`: Gestión administrativa desde Admin General para generar galerías privadas independientes (slug sin PII + contraseña hasheada con `scrypt`), listar estado/participantes y revocar acceso inmediatamente.
   - `autenticarGaleriaPrivadaAction`, `cerrarSesionGaleriaPrivadaAction`, `obtenerGaleriaPrivadaAutorizada`: Autenticación con rate limiting en PostgreSQL, sesión persistente `HttpOnly` vinculada a `slug` y `session_version`, y lectura de comprobantes agrupados por participante.
+- **`saldos-actions.ts`:**
+  - `obtenerSaldosAdminGeneralAction`: Consulta consolidada de todas las `personas` (con o sin inscripción activa) y su saldo calculado (`SUM(CREDITO) - SUM(DEBITO)`) + historial cronológico.
+  - `registrarMovimientoSaldoAction` y `revertirMovimientoSaldoAction`: Registro atómico de créditos/débitos (bloqueando saldos negativos) y reversiones compensatorias auditables, protegidos por `verificarAdminGeneralSession()`.
+  - `previsualizarCsvRaviolesAction`, `previsualizarCsvRaviolesLocalAction` y `confirmarImportacionRaviolesAction`: Vista previa de CSV de venta de ravioles con clasificación por DNI/nombre e importación atómica e idempotente tras confirmación administrativa explícita.
 
 ---
 

@@ -151,4 +151,18 @@ Para temporadas futuras o revisiones estructurales, se evaluaron tres alternativ
 4. **Persistencia y Revocación:** Las galerías no vencen automáticamente (siguen funcionando meses después) hasta su revocación manual desde Admin General. La revocación bloquea inmediatamente el acceso, invalida sesiones previas y conserva intactos los comprobantes originales.
 5. **Integración con Excel:** Se conservan los 3 perfiles (`rendicion`, `administrativa`, `personalizada`) y la exportación sin galería. Al exportar con galería, se incluye la columna `Comprobantes` con el enlace compartible; la contraseña nunca se incluye en el Excel ni en la URL.
 
+---
+
+## 10. Saldos a Favor por Persona e Importación de Ganancias de Ravioles
+
+1. **Identidad Desacoplada (`personas`):** Los saldos a favor se asocian a la entidad canónica `personas` (identificada por DNI normalizado de 7 a 9 dígitos), independiente de tener o no una inscripción activa en Campamentos 2027.
+2. **Libro Mayor Inmutable:** Cada operación se registra como `CREDITO` o `DEBITO` en pesos enteros positivos (`BIGINT > 0`) con categoría (`VENTA_RAVIOLES`, `CAMPAMENTO`, `DEVOLUCION`, `BUZOS`, `OTRO`), concepto, responsable y referencia de origen. El saldo disponible es siempre `SUM(CREDITO) - SUM(DEBITO)` y nunca puede ser negativo.
+3. **Sin Edición ni Borrado Silencioso:** Los movimientos confirmados no pueden editarse ni eliminarse. Toda corrección se realiza mediante un movimiento compensatorio de reversión único y auditable (`reversion_de_id`).
+4. **Reglas de Importación de Ravioles:**
+   - El importe acreditable proviene exclusivamente de la columna `Ganacia para c/u` (nunca `Monto` total de venta ni filas de resumen al pie).
+   - La identificación se realiza por DNI normalizado (eliminando sufijo `.0` y rechazando notación científica) y contrastando el nombre contra el padrón.
+   - Nunca se crean personas automáticamente ni se acreditan DNIs duplicados, filas sin DNI o coincidencias dudosas sin revisión humana explícita.
+   - La acreditación requiere vista previa y confirmación explícita en Admin General, se ejecuta en una sola transacción atómica (rollback total ante error) y es idempotente por `idempotency_key` para prevenir duplicaciones.
+   - Los archivos CSV con datos personales se mantienen localmente en `private-data/` (excluido de Git) y nunca se loguean DNIs ni nombres.
+
 
