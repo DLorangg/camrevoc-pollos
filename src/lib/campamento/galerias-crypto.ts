@@ -12,7 +12,7 @@
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 
 export const GALERIA_SESSION_COOKIE_NAME = "campa_galeria_session";
-export const GALERIA_SESSION_MAX_AGE_SECONDS = 60 * 60 * 8; // 8 horas
+export const GALERIA_SESSION_MAX_AGE_SECONDS = 60 * 60 * 72; // 72 horas (3 días)
 const GALERIA_SESSION_DOMAIN = "campa_galeria_session.v1";
 
 const SLUG_REGEX = /^[A-Za-z0-9_-]{24,64}$/;

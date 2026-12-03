@@ -425,9 +425,11 @@ const { exportarCampamentoExcelAction } = await import(
   "../src/app/campamento/actions/admin-general-actions.ts"
 );
 
-const { verifyGaleriaSessionToken, signGaleriaSessionToken } = await import(
-  "../src/lib/campamento/galerias-crypto.ts"
-);
+const {
+  GALERIA_SESSION_MAX_AGE_SECONDS,
+  verifyGaleriaSessionToken,
+  signGaleriaSessionToken,
+} = await import("../src/lib/campamento/galerias-crypto.ts");
 
 function makeFakeRequest(url, cookieValue) {
   return {
@@ -552,6 +554,8 @@ await test("4. Sesión persistente permite ver galería y archivos sin reingresa
   const cookie = mockCookieJar.get("campa_galeria_session");
   assert.ok(cookie);
   assert.equal(cookie.options.httpOnly, true);
+  assert.equal(cookie.options.maxAge, 60 * 60 * 72);
+  assert.equal(cookie.options.maxAge, GALERIA_SESSION_MAX_AGE_SECONDS);
   assert.equal(cookie.options.path, `/campamento/galeria/${gA.galeria.slug}`);
 
   // Consultar galería A con sesión
@@ -624,7 +628,7 @@ await test("5. Revocación invalida sesiones existentes de inmediato y conserva 
   assert.equal(dbState.storageFiles.size, 5);
 });
 
-await test("6. Persistencia a 60 días: la galería sigue activa pero una sesión expirada requiere re-autenticación", async () => {
+await test("6. Vencimiento de sesión a las 72h y persistencia indefinida de la galería (60 días)", async () => {
   resetState();
   mockAdminGeneralSession = true;
   const g = await crearGaleriaComprobantesAction({
@@ -633,7 +637,11 @@ await test("6. Persistencia a 60 días: la galería sigue activa pero una sesió
 
   const now = Date.now();
   const token = signGaleriaSessionToken({ slug: g.galeria.slug, galeriaId: g.galeria.id, sessionVersion: 1 }, now);
-  assert.ok(verifyGaleriaSessionToken(token, g.galeria.slug, now + 60_000));
+  assert.equal(GALERIA_SESSION_MAX_AGE_SECONDS, 60 * 60 * 72);
+  // Sigue válida a las 71h 59m (supera ampliamente las antiguas 8h)
+  assert.ok(verifyGaleriaSessionToken(token, g.galeria.slug, now + (72 * 3600 - 60) * 1000));
+  // Vence exactamente a las 72h (requiere reingresar contraseña)
+  assert.equal(verifyGaleriaSessionToken(token, g.galeria.slug, now + 72 * 3600 * 1000), null);
   // 60 días después la sesión expiró, pero la galería sigue ACTIVA y acepta la contraseña
   assert.equal(verifyGaleriaSessionToken(token, g.galeria.slug, now + 60 * 24 * 60 * 60 * 1000), null);
   const relogin = await autenticarGaleriaPrivadaAction(g.galeria.slug, g.galeria.password);
