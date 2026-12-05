@@ -8,6 +8,7 @@ import {
   verificarAdminGeneralSession,
 } from "@/app/campamento/actions/admin-general-auth";
 import { resolveTrustedClientIpFromHeaders } from "@/lib/campamento/trusted-ip";
+import { esEtapaRaviolesValida } from "@/config/ravioles";
 import { calcularTotalesSaldo } from "@/lib/campamento/saldos";
 import {
   calcularMetricasRavioles,
@@ -604,6 +605,12 @@ export async function resolverIdentidadPedidoRaviolesAction(
       typeof input.etapa === "string" && input.etapa.trim().length > 0
         ? input.etapa.trim().slice(0, 60)
         : null;
+    if (etapa !== null && !esEtapaRaviolesValida(etapa)) {
+      return {
+        ok: false,
+        error: "La etapa seleccionada no es válida. Seleccioná una etapa entre 1ra Etapa y 7ma Etapa.",
+      };
+    }
 
     rpcParams = {
       p_pedido_id: input.pedidoId.trim(),

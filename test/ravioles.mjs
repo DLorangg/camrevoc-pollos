@@ -897,10 +897,33 @@ await test("6. Registro completo (padrón y DNI inexistente), duplicado de compr
   assert.equal(prepDup.ok, false);
   assert.match(prepDup.error, /ya fue cargado/i);
 
-  // Caso B: DNI inexistente en padrón -> entra para revisión administrativa sin persona_id
+  // Caso B: DNI inexistente en padrón -> solo admite etapas 1ra a 7ma (rechaza "Animadores"/"Coordinación")
+  assert.deepEqual(Array.from(config.ETAPAS_RAVIOLES), [
+    "1ra Etapa",
+    "2da Etapa",
+    "3ra Etapa",
+    "4ta Etapa",
+    "5ta Etapa",
+    "6ta Etapa",
+    "7ma Etapa",
+  ]);
   const l3 = await publicActions.buscarAnimadorRaviolesPorDni("49123456");
   assert.equal(l3.animador.encontrado, false);
   const jpg2 = makeJpegFixture("unmatched");
+  const prepInvalidEtapa = await publicActions.prepararSubidaComprobanteRavioles({
+    dni: "49123456",
+    identityToken: l3.animador.identityToken,
+    identidadConfirmada: true,
+    apellido: "Ledesma",
+    nombre: "Bruno",
+    etapa: "Animadores",
+    cajasPollo: 2,
+    cajasVerdura: 0,
+    archivo: jpg2.meta,
+  });
+  assert.equal(prepInvalidEtapa.ok, false);
+  assert.match(prepInvalidEtapa.error, /1ra Etapa y 7ma Etapa/i);
+
   const prep2 = await publicActions.prepararSubidaComprobanteRavioles({
     dni: "49123456",
     identityToken: l3.animador.identityToken,
