@@ -221,4 +221,98 @@ export interface GaleriaPublicaAutorizadaDTO {
   grupos: GaleriaPublicaGrupoParticipante[];
 }
 
+// ─── Tipos para Saldos a Favor por Persona e Importación de Ravioles ─────────
+
+export type TipoMovimientoSaldo = "CREDITO" | "DEBITO";
+export type CategoriaMovimientoSaldo =
+  | "VENTA_RAVIOLES"
+  | "CAMPAMENTO"
+  | "DEVOLUCION"
+  | "BUZOS"
+  | "OTRO";
+
+export interface PersonaCampamento {
+  id: string;
+  created_at: string;
+  updated_at?: string;
+  dni: string;
+  apellido: string;
+  nombre: string;
+  etapa_referencia: string | null;
+}
+
+export interface MovimientoSaldo {
+  id: string;
+  created_at: string;
+  persona_id: string;
+  tipo: TipoMovimientoSaldo;
+  importe: number;
+  concepto: string;
+  categoria: CategoriaMovimientoSaldo;
+  responsable: string;
+  referencia_origen: string | null;
+  reversion_de_id: string | null;
+  idempotency_key: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface ResumenSaldoPersona {
+  persona: PersonaCampamento;
+  tieneInscripcionActiva: boolean;
+  saldoDisponible: number;
+  totalCreditos: number;
+  totalDebitos: number;
+  cantidadMovimientos: number;
+  movimientos: MovimientoSaldo[];
+  movimientosRevertidosIds: string[];
+}
+
+export type EstadoCoincidenciaRavioles =
+  | "COINCIDENCIA_EXACTA"
+  | "COINCIDENCIA_DUDOSA"
+  | "PERSONA_NO_ENCONTRADA"
+  | "DNI_DUPLICADO"
+  | "REGISTRO_INCOMPLETO_O_INVALIDO";
+
+export interface FilaPreviewRavioles {
+  filaNumero: number;
+  dniOriginal: string;
+  dniNormalizado: string | null;
+  nombreCsv: string;
+  etapaReferencia: string;
+  fechaRegistro: string | null;
+  cajasVerdura: number | null;
+  cajasPollo: number | null;
+  totalCajas: number | null;
+  montoTotalVenta: number | null;
+  gananciaIndividual: number | null;
+  estado: EstadoCoincidenciaRavioles;
+  motivo: string;
+  personaId: string | null;
+  personaNombreSistema: string | null;
+  referenciaOrigen: string | null;
+  idempotencyKey: string | null;
+  yaAcreditado: boolean;
+  /** true solo si es COINCIDENCIA_EXACTA y aún no acreditado (las dudosas requieren aprobación explícita) */
+  seleccionablePorDefecto: boolean;
+}
+
+export interface PreviewImportacionRavioles {
+  periodoDetectado: string;
+  origenDescripcion: string;
+  totalFilasLeidas: number;
+  conteos: {
+    coincidenciaExacta: number;
+    coincidenciaDudosa: number;
+    personaNoEncontrada: number;
+    dniDuplicado: number;
+    incompletoOInvalido: number;
+    yaAcreditados: number;
+  };
+  totalImporteExactas: number;
+  totalImporteDudosas: number;
+  totalImporteAcreditable: number;
+  filas: FilaPreviewRavioles[];
+}
+
 
