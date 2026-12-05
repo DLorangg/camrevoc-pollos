@@ -11,6 +11,7 @@ import {
 import {
   CAMPANIA_RAVIOLES_ACTUAL,
   CIERRE_PEDIDOS_RAVIOLES_LABEL,
+  esEtapaRaviolesValida,
   estaCerradaVentaRavioles,
   getRaviolesEffectiveNowMs,
 } from "@/config/ravioles";
@@ -629,6 +630,12 @@ export async function prepararSubidaComprobanteRavioles(
         error: "Ingresá tu nombre y apellido para registrar el pedido para revisión administrativa.",
       };
     }
+    if (etapaInput !== null && !esEtapaRaviolesValida(etapaInput)) {
+      return {
+        ok: false,
+        error: "La etapa seleccionada no es válida. Seleccioná una etapa entre 1ra Etapa y 7ma Etapa.",
+      };
+    }
   }
 
   const supabase = createCampamentoClient();
@@ -675,6 +682,9 @@ export async function prepararSubidaComprobanteRavioles(
         ok: false,
         error: "Volvé a consultar tu DNI para verificar tus datos.",
       };
+    }
+    if (etapaFinal !== null && !esEtapaRaviolesValida(etapaFinal)) {
+      etapaFinal = null;
     }
   }
 

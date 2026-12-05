@@ -44,9 +44,13 @@ export const ETAPAS_RAVIOLES = [
   "5ta Etapa",
   "6ta Etapa",
   "7ma Etapa",
-  "Animadores",
-  "Coordinación",
 ] as const;
+
+export type EtapaRavioles = (typeof ETAPAS_RAVIOLES)[number];
+
+export function esEtapaRaviolesValida(etapa: string): etapa is EtapaRavioles {
+  return (ETAPAS_RAVIOLES as readonly string[]).includes(etapa);
+}
 
 export function formatPrecioRavioles(monto: number): string {
   return new Intl.NumberFormat("es-AR", {
