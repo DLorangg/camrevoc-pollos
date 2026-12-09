@@ -270,16 +270,43 @@ export interface ResumenSaldoPersona {
 export type EstadoCoincidenciaRavioles =
   | "COINCIDENCIA_EXACTA"
   | "COINCIDENCIA_DUDOSA"
-  | "PERSONA_NO_ENCONTRADA"
-  | "DNI_DUPLICADO"
-  | "REGISTRO_INCOMPLETO_O_INVALIDO";
+  | "ALTA_NUEVA_IDENTIDAD"
+  | "MULTIPLE_REGISTRO_MISMO_DNI"
+  | "EXCLUIDO_O_INVALIDO";
+
+export type ModoIdentidadImportacionRavioles = "EXISTENTE" | "CREAR_PERSONA";
+
+export interface DecisionFilaImportacionRavioles {
+  /** Identificador determinista del registro (independiente del número de fila). */
+  registroId: string;
+  accion: "IMPORTAR" | "EXCLUIR";
+  apellido?: string;
+  nombre?: string;
+  etapaReferencia?: string | null;
+  motivo?: string;
+}
+
+export interface ManifiestoDecisionesRavioles {
+  version: 1;
+  periodo: string;
+  generadoEn: string;
+  decisiones: DecisionFilaImportacionRavioles[];
+}
 
 export interface FilaPreviewRavioles {
+  /** Identificador determinista de la fila (independiente del orden físico del CSV). */
+  registroId: string;
+  /** Número de fila informativo en el archivo cargado (no interviene en claves ni hashes). */
   filaNumero: number;
+  /** Ocurrencia canónica (1-indexed) dentro de registros con la misma huella base. */
+  ocurrenciaCanonica: number;
   dniOriginal: string;
   dniNormalizado: string | null;
   nombreCsv: string;
+  apellidoPropuesto: string;
+  nombrePropuesto: string;
   etapaReferencia: string;
+  etapaPropuesta: string | null;
   fechaRegistro: string | null;
   cajasVerdura: number | null;
   cajasPollo: number | null;
@@ -287,13 +314,17 @@ export interface FilaPreviewRavioles {
   montoTotalVenta: number | null;
   gananciaIndividual: number | null;
   estado: EstadoCoincidenciaRavioles;
+  /** Modo de resolución de identidad en `public.personas` (null si excluido/inválido). */
+  modoIdentidad: ModoIdentidadImportacionRavioles | null;
   motivo: string;
   personaId: string | null;
   personaNombreSistema: string | null;
   referenciaOrigen: string | null;
   idempotencyKey: string | null;
   yaAcreditado: boolean;
-  /** true solo si es COINCIDENCIA_EXACTA y aún no acreditado (las dudosas requieren aprobación explícita) */
+  /** true si el registro puede aprobarse/importarse (existente o alta de nueva identidad). */
+  habilitadoParaImportar: boolean;
+  /** true si viene preseleccionado por defecto en la vista previa. */
   seleccionablePorDefecto: boolean;
 }
 
@@ -304,13 +335,15 @@ export interface PreviewImportacionRavioles {
   conteos: {
     coincidenciaExacta: number;
     coincidenciaDudosa: number;
-    personaNoEncontrada: number;
-    dniDuplicado: number;
-    incompletoOInvalido: number;
+    altaNuevaIdentidad: number;
+    multipleRegistroMismoDni: number;
+    excluidoOInvalido: number;
     yaAcreditados: number;
   };
   totalImporteExactas: number;
+  totalImporteAltasNuevas: number;
   totalImporteDudosas: number;
+  totalImporteMultiplesDni: number;
   totalImporteAcreditable: number;
   filas: FilaPreviewRavioles[];
 }
