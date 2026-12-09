@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ExternalLink,
   Eye,
+  FileSpreadsheet,
   LogOut,
   Package,
   RefreshCw,
@@ -39,6 +40,7 @@ import { filtrarPedidosRavioles } from "@/lib/ravioles/domain";
 import ResolverIdentidadModal from "./ResolverIdentidadModal";
 import PedidoDetalleModal from "./PedidoDetalleModal";
 import RaviolesRetiroSection from "./RaviolesRetiroSection";
+import ImportadorHistoricoModal from "./ImportadorHistoricoModal";
 import type { PersonaCampamento } from "@/types/campamento";
 import type {
   EstadoPagoRavioles,
@@ -116,6 +118,7 @@ export default function RaviolesAdminDashboard({
 
   const [pedidoResolver, setPedidoResolver] = useState<RaviolesPedidoAdmin | null>(null);
   const [pedidoDetalle, setPedidoDetalle] = useState<RaviolesPedidoAdmin | null>(null);
+  const [mostrarImportadorHistorico, setMostrarImportadorHistorico] = useState(false);
   const [modalAccion, setModalAccion] = useState<
     | { tipo: "RECHAZAR"; pedido: RaviolesPedidoAdmin }
     | { tipo: "REVERTIR"; pedido: RaviolesPedidoAdmin }
@@ -843,15 +846,26 @@ export default function RaviolesAdminDashboard({
         {/* ─── PESTAÑA 3: HISTORIAL DE MOVIMIENTOS DE SALDO ─── */}
         {tab === "SALDOS" && (
           <section className="space-y-3">
-            <div className="rounded-2xl border border-slate-200 bg-white p-4">
-              <h2 className="text-sm font-extrabold text-slate-900">
-                Historial auditable en libro mayor (<code>public.saldos_movimientos</code>)
-              </h2>
-              <p className="mt-0.5 text-xs text-slate-500">
-                Muestra los movimientos de categoría <code>VENTA_RAVIOLES</code> y los movimientos
-                de las personas vinculadas a pedidos de ravioles. Ningún movimiento se borra; las
-                correcciones se registran mediante movimientos compensatorios.
-              </p>
+            <div className="flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                <h2 className="text-sm font-extrabold text-slate-900">
+                  Historial auditable en libro mayor (<code>public.saldos_movimientos</code>)
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Muestra los movimientos de categoría <code>VENTA_RAVIOLES</code> y los movimientos
+                  de las personas vinculadas a pedidos de ravioles. Ningún movimiento se borra; las
+                  correcciones se registran mediante movimientos compensatorios.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMostrarImportadorHistorico(true)}
+                disabled={migracionPendiente}
+                className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-xl bg-amber-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-amber-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <FileSpreadsheet className="h-4 w-4" />
+                Importar histórico (CSV)
+              </button>
             </div>
 
             <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white shadow-xs">
@@ -951,6 +965,17 @@ export default function RaviolesAdminDashboard({
           }
           onClose={() => setPedidoDetalle(null)}
           onVerComprobante={handleVerComprobante}
+        />
+      )}
+
+      {/* Modal: Importador histórico de ganancias de Ravioles */}
+      {mostrarImportadorHistorico && (
+        <ImportadorHistoricoModal
+          responsableDefault={responsable.trim()}
+          onClose={() => setMostrarImportadorHistorico(false)}
+          onImported={(msg) => {
+            setFeedback({ tipo: "ok", texto: msg });
+          }}
         />
       )}
 

@@ -40,3 +40,12 @@
 1. En la pestaña **Entrega y Retiro 19/12** de `/ravioles/admin`, la mesa de entrega consulta los pedidos agrupados por animador (con filtros por animador, etapa y estado de retiro, totales de cajas de pollo/verdura/total y botón de impresión).
 2. Solo los pedidos con pago `APROBADO` muestran el botón **Marcar retirado** (`rav_registrar_retiro`).
 3. Si se requiere corregir una marca accidental, **Deshacer** devuelve `estado_retiro` a `PENDIENTE` dejando el evento `RETIRO_ANULADO` en la bitácora sin afectar el estado del pago ni el saldo acreditado.
+
+---
+
+## 4. Flujo de Importación Histórica de Ganancias (`/ravioles/admin` → *Historial de Saldos*)
+
+1. En la pestaña **Historial de Saldos**, Administración hace clic en **Importar histórico (CSV)** (`ImportadorHistoricoModal`).
+2. Carga el CSV histórico conciliado (`previsualizarImportacionHistoricaRaviolesAction`, con lectura paginada de `personas` y `saldos_movimientos`) y revisa cada registro clasificado (*Existente · Exacta*, *Nueva identidad*, *Contrastar nombre*, *Múltiple fila mismo DNI* o *Excluido / Inválido*).
+3. Para las identidades nuevas (`ALTA_NUEVA_IDENTIDAD`), revisa/ajusta apellido, nombre y etapa opcional (`1ra Etapa`–`7ma Etapa`); puede incluir o excluir filas puntuales y exportar/importar sus decisiones como manifiesto JSON reproducible por `registroId`.
+4. Al confirmar explícitamente (incluyendo confirmación adicional de creación de identidades nuevas cuando aplica), `confirmarImportacionHistoricaRaviolesAction` re-analiza el CSV 100% en servidor y ejecuta la RPC atómica `campa_importar_ravioles_historico_atomico`, que crea únicamente las identidades nuevas en `public.personas` (0 en `inscriptos`) y delega la acreditación en `campa_importar_lote_saldos` dentro de una sola transacción. Repetir la importación omite los duplicados sin duplicar personas ni créditos.

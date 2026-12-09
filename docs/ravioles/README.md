@@ -2,7 +2,7 @@
 
 El módulo **Ravioles** reemplaza el Google Forms histórico por un sistema integrado dentro de la web de **CAMREVOC (Casa Salesiana Don Bosco Neuquén)**, conectado directamente a la entidad canónica `public.personas` y al libro mayor inmutable `public.saldos_movimientos` en el proyecto Supabase `camrevoc-campa`.
 
-> **Nota de estado:** Implementado y validado (pruebas unitarias + PostgreSQL 17.6 local descartable). Las migraciones 6 ([`docs/sql/2026-campamento-saldos-favor.sql`](../sql/2026-campamento-saldos-favor.sql)) y 7 ([`docs/sql/2026-ravioles-pedidos.sql`](../sql/2026-ravioles-pedidos.sql)) **ya fueron aplicadas y verificadas en `camrevoc-campa`**. El enlace público en la landing institucional (`src/app/page.tsx`) permanece deshabilitado hasta autorización explícita de difusión.
+> **Nota de estado:** Implementado y validado (pruebas unitarias + PostgreSQL 17.6 local descartable). Las migraciones 6 ([`docs/sql/2026-campamento-saldos-favor.sql`](../sql/2026-campamento-saldos-favor.sql)), 7 ([`docs/sql/2026-ravioles-pedidos.sql`](../sql/2026-ravioles-pedidos.sql)) y 8 ([`docs/sql/2026-campamento-identidad-importador.sql`](../sql/2026-campamento-identidad-importador.sql), SHA-256 `8A28B614D8664C3DADAD79D82A066314D180D3DB865A54B179B4DB58AE8F69D8`, con respaldos pre-migración validados y endurecimientos `H-M8-01`/`H-M8-02` verificados) **ya fueron aplicadas y verificadas en `camrevoc-campa`**. El importador histórico web en `/ravioles/admin` aún requiere completar su publicación (commit/PR/deploy), la acreditación histórica de saldos sigue pendiente (`saldos_movimientos = 0`) y el enlace público en la landing institucional (`src/app/page.tsx`) permanece deshabilitado hasta autorización explícita de difusión.
 
 ---
 
@@ -27,6 +27,7 @@ El módulo **Ravioles** reemplaza el Google Forms histórico por un sistema inte
 - **Server Actions:**
   - `src/app/ravioles/actions/public-actions.ts` (`buscarAnimadorRaviolesPorDni`, `prepararSubidaComprobanteRavioles`, `confirmarPedidoRavioles`, `cancelarSubidaComprobanteRavioles`)
   - `src/app/ravioles/actions/admin-actions.ts` (`loginAdminRaviolesAction`, `obtenerDashboardRaviolesAction`, `obtenerUrlComprobanteRaviolesAction`, `resolverIdentidadPedidoRaviolesAction`, `corregirIdentidadExcepcionRaviolesAction`, `aprobarPedidoRaviolesAction`, `rechazarPedidoRaviolesAction`, `revertirAprobacionRaviolesAction`, `registrarRetiroRaviolesAction`)
+  - `src/app/ravioles/actions/importador-historico-actions.ts` (`previsualizarImportacionHistoricaRaviolesAction`, `confirmarImportacionHistoricaRaviolesAction`)
 - **Componentes UI:**
   - `src/components/ravioles/RaviolesOrderForm.tsx`
   - `src/components/ravioles/admin/RaviolesAdminDashboard.tsx`
@@ -34,11 +35,15 @@ El módulo **Ravioles** reemplaza el Google Forms histórico por un sistema inte
   - `src/components/ravioles/admin/RaviolesRetiroSection.tsx`
   - `src/components/ravioles/admin/ResolverIdentidadModal.tsx`
   - `src/components/ravioles/admin/PedidoDetalleModal.tsx`
+  - `src/components/ravioles/admin/ImportadorHistoricoModal.tsx`
 - **SQL y pruebas:**
   - `docs/sql/2026-campamento-saldos-favor.sql` (Migración 6, aplicada en `camrevoc-campa`)
   - `docs/sql/2026-ravioles-pedidos.sql` (Migración 7, aplicada en `camrevoc-campa`)
+  - `docs/sql/2026-campamento-identidad-importador.sql` (Migración 8, aplicada y verificada en `camrevoc-campa`; SHA-256 `8A28B614D8664C3DADAD79D82A066314D180D3DB865A54B179B4DB58AE8F69D8`)
   - `test/ravioles.mjs`
   - `test/postgres-integration-ravioles.mjs`
+  - `test/ravioles-importador-historico.mjs`
+  - `test/postgres-integration-importador-historico.mjs`
 
 ---
 
