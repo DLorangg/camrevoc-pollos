@@ -38,7 +38,7 @@ export interface DevolucionCampamento {
   confirmado_at: string | null;
 }
 
-export type EstadoPagoRegistro = "PENDIENTE" | "APROBADO" | "RECHAZADO";
+export type EstadoPagoRegistro = "PENDIENTE" | "APROBADO" | "RECHAZADO" | "REVERTIDO";
 export type SubidoPor = "FAMILIA" | "COORDINADOR";
 
 export interface PagoCampamento {
@@ -267,6 +267,12 @@ export interface ResumenSaldoPersona {
   movimientosRevertidosIds: string[];
 }
 
+export type TipoErrorCargaSaldos =
+  | "MIGRACION_PENDIENTE"
+  | "PERMISOS"
+  | "CONEXION"
+  | "INESPERADO";
+
 export type EstadoCoincidenciaRavioles =
   | "COINCIDENCIA_EXACTA"
   | "COINCIDENCIA_DUDOSA"
@@ -346,6 +352,77 @@ export interface PreviewImportacionRavioles {
   totalImporteMultiplesDni: number;
   totalImporteAcreditable: number;
   filas: FilaPreviewRavioles[];
+}
+
+// ─── Solicitudes de Pago de Campamento con Saldo a Favor (Migración 9) ───────
+
+export type EstadoSolicitudPagoSaldo = "PENDIENTE" | "APROBADA" | "RECHAZADA" | "REVERTIDA";
+
+export interface SolicitudSaldoPendientePublicaDTO {
+  montoSaldo: number;
+  montoComplemento: number;
+  created_at: string;
+}
+
+/**
+ * DTO público estrictamente acotado para consultar disponibilidad de saldo a favor
+ * en `/campamento/pagos` (requiere `pagoToken` HMAC válido).
+ * No expone `persona_id`, historial de movimientos, totales históricos de créditos/débitos
+ * ni saldos excedentes por encima de la deuda actual del campamento.
+ */
+export interface DisponibilidadSaldoCampamentoDTO {
+  tieneSaldoDisponible: boolean;
+  /** Topeado en `min(saldoDisponibleNetoDePendientes, deudaActualCampamento)`. */
+  saldoAplicableMaximo: number;
+  /** true cuando el saldo aplicable cubre el 100% de la deuda actual del campamento. */
+  cubreTotalidadDeuda: boolean;
+  /** Remanente mínimo a abonar si se aplica todo `saldoAplicableMaximo`. */
+  remanenteMinimo: number;
+  deudaActual: number;
+  solicitudesPendientes: SolicitudSaldoPendientePublicaDTO[];
+  montoSaldoPendienteTotal: number;
+}
+
+export interface SolicitudPagoSaldoAdmin {
+  id: string;
+  created_at: string;
+  updated_at: string;
+  inscripto_id: string;
+  persona_id: string;
+  destino: string;
+  etapa: string;
+  tarifa_snapshot: number;
+  deuda_snapshot: number;
+  monto_saldo: number;
+  monto_complemento: number;
+  es_efectivo: boolean;
+  recibido_por: string | null;
+  comprobante_url: string | null;
+  contacto_telefono: string | null;
+  observaciones: string | null;
+  estado: EstadoSolicitudPagoSaldo;
+  saldo_movimiento_id: string | null;
+  pago_saldo_id: string | null;
+  pago_complemento_id: string | null;
+  reversion_movimiento_id: string | null;
+  resuelto_por: string | null;
+  resuelto_at: string | null;
+  motivo_rechazo: string | null;
+  revertido_por: string | null;
+  revertido_at: string | null;
+  motivo_reversion: string | null;
+  // Campos enriquecidos en servidor para Admin General
+  inscriptoNombre: string;
+  inscriptoApellido: string;
+  inscriptoDni: string;
+  inscriptoEstado: EstadoInscripcion;
+  tieneDevolucion: boolean;
+  montoPagosPendientesTradicionales: number;
+  comprobanteSha256: string | null;
+  comprobanteDuplicadoCount: number;
+  deudaActualCampamento: number;
+  saldoDisponibleActual: number;
+  saldoSuficienteAhora: boolean;
 }
 
 

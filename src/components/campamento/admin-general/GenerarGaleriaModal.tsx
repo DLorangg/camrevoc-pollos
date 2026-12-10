@@ -53,7 +53,12 @@ export default function GenerarGaleriaModal({
   const totalComprobantesEstimados = seleccionados.reduce((sum, ins) => {
     const urls = new Set(
       ins.pagos
-        .filter((p) => p.estado !== "RECHAZADO" && Boolean(p.comprobante_url?.trim()))
+        .filter(
+          (p) =>
+            p.estado !== "RECHAZADO" &&
+            p.estado !== "REVERTIDO" &&
+            Boolean(p.comprobante_url?.trim()),
+        )
         .map((p) => p.comprobante_url!.trim()),
     );
     return sum + urls.size;

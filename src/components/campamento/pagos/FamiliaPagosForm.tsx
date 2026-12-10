@@ -15,15 +15,22 @@ import {
   ArrowRight,
   HelpCircle,
   Clock,
+  Wallet,
 } from "lucide-react";
 import BankCardCampamento from "@/components/campamento/BankCardCampamento";
 import { formatPrecio } from "@/config/campamento";
+import type { DisponibilidadSaldoCampamentoDTO } from "@/types/campamento";
+import { calcularDesglosePagoConSaldo } from "@/lib/campamento/pagos-saldo";
 import {
   buscarInscriptoPorDni,
   prepararSubidaPagoFamilia,
   renovarSubidaPagoFamilia,
   confirmarSubidaPagoFamilia,
   cancelarSubidaPagoFamilia,
+  consultarDisponibilidadSaldoCampamento,
+  solicitarPagoSoloSaldoFamilia,
+  prepararSolicitudPagoSaldoConComplemento,
+  confirmarSolicitudPagoSaldoConComplemento,
   type BuscarInscriptoPagoResult,
 } from "@/app/campamento/actions/familia-pagos";
 
@@ -115,6 +122,23 @@ export default function FamiliaPagosForm() {
   const [errorHermano, setErrorHermano] = useState<string | null>(null);
   const [hermanoEncontrado, setHermanoEncontrado] = useState<InscriptoEncontrado | null>(null);
 
+  // Estado de Saldo a Favor (consultado únicamente tras confirmar al participante con pagoToken)
+  const [disponibilidadSaldo, setDisponibilidadSaldo] =
+    useState<DisponibilidadSaldoCampamentoDTO | null>(null);
+  const [cargandoSaldo, setCargandoSaldo] = useState(false);
+  const [usarSaldoFavor, setUsarSaldoFavor] = useState(false);
+  const [montoSaldoAplicar, setMontoSaldoAplicar] = useState<string>("");
+  const [incluirComplementoSaldo, setIncluirComplementoSaldo] = useState(true);
+  const [resumenExitoSaldo, setResumenExitoSaldo] = useState<{
+    montoSaldo: number;
+    montoComplemento: number;
+    esEfectivo: boolean;
+  } | null>(null);
+  const saldoAttemptIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const pendingSaldoUploadRetryRef = useRef<{ fingerprint: string; uploadAuthToken: string } | null>(
+    null,
+  );
+
   // Paso 4: Comprobante y datos de contacto
   const [comprobante, setComprobante] = useState<File | null>(null);
   const [errorArchivo, setErrorArchivo] = useState<string | null>(null);
@@ -142,6 +166,13 @@ export default function FamiliaPagosForm() {
     setErrorPrincipal(null);
     setInscriptoPrincipal(null);
     setConfirmadoPrincipal(false);
+    setDisponibilidadSaldo(null);
+    setUsarSaldoFavor(false);
+    setMontoSaldoAplicar("");
+    setIncluirComplementoSaldo(true);
+    setResumenExitoSaldo(null);
+    saldoAttemptIdempotencyRef.current = null;
+    pendingSaldoUploadRetryRef.current = null;
 
     startBuscarPrincipal(async () => {
       try {
@@ -163,6 +194,83 @@ export default function FamiliaPagosForm() {
         );
       }
     });
+  };
+
+  const handleConfirmarPrincipal = () => {
+    if (!inscriptoPrincipal) return;
+    setConfirmadoPrincipal(true);
+    setErrorEnvio(null);
+    setDisponibilidadSaldo(null);
+    setUsarSaldoFavor(false);
+    setMontoSaldoAplicar("");
+    setIncluirComplementoSaldo(true);
+
+    if (inscriptoPrincipal.saldoPendiente <= 0) {
+      return;
+    }
+
+    setCargandoSaldo(true);
+    consultarDisponibilidadSaldoCampamento({
+      dni: inscriptoPrincipal.dni,
+      pagoToken: inscriptoPrincipal.pagoToken,
+    })
+      .then((res) => {
+        if (res.ok && res.disponibilidad) {
+          setDisponibilidadSaldo(res.disponibilidad);
+        }
+      })
+      .catch(() => {
+        // Si falla la consulta de saldo, el flujo normal de transferencia/efectivo sigue disponible sin bloqueo
+      })
+      .finally(() => {
+        setCargandoSaldo(false);
+      });
+  };
+
+  const deudaVigentePrincipal =
+    disponibilidadSaldo && typeof disponibilidadSaldo.deudaActual === "number" && disponibilidadSaldo.deudaActual > 0
+      ? disponibilidadSaldo.deudaActual
+      : inscriptoPrincipal?.saldoPendiente ?? 0;
+
+  const handleToggleUsarSaldoFavor = (checked: boolean) => {
+    setUsarSaldoFavor(checked);
+    setErrorEnvio(null);
+    if (!checked || !disponibilidadSaldo || !inscriptoPrincipal) {
+      setMontoSaldoAplicar("");
+      setIncluirComplementoSaldo(true);
+      if (inscriptoPrincipal && deudaVigentePrincipal > 0) {
+        setMontoPrincipal(String(Math.trunc(deudaVigentePrincipal)));
+      }
+      return;
+    }
+    const maxAplicable = disponibilidadSaldo.saldoAplicableMaximo;
+    const remanente = Math.max(0, deudaVigentePrincipal - maxAplicable);
+    setMontoSaldoAplicar(String(maxAplicable));
+    setIncluirComplementoSaldo(remanente > 0);
+    setMontoPrincipal(remanente > 0 ? String(remanente) : "0");
+    if (remanente === 0) {
+      setEsEfectivo(false);
+      setRecibidoPor("");
+      setComprobante(null);
+      setErrorArchivo(null);
+    }
+  };
+
+  const handleCambiarMontoSaldo = (valor: string) => {
+    setMontoSaldoAplicar(valor);
+    setErrorEnvio(null);
+    if (!inscriptoPrincipal || !disponibilidadSaldo) return;
+    const n = Number(valor);
+    const saldoVal = Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), disponibilidadSaldo.saldoAplicableMaximo) : 0;
+    const remanente = Math.max(0, deudaVigentePrincipal - saldoVal);
+    if (remanente === 0) {
+      setIncluirComplementoSaldo(false);
+      setMontoPrincipal("0");
+      setEsEfectivo(false);
+      setRecibidoPor("");
+    } else if (incluirComplementoSaldo) {
+      setMontoPrincipal(String(remanente));
+    }
   };
 
   // ─── Buscar y Gestionar Hermanos (hasta 6 participantes totales) ─────────────
@@ -228,6 +336,14 @@ export default function FamiliaPagosForm() {
         monto: ins.saldoPendiente > 0 ? String(Math.trunc(ins.saldoPendiente)) : "",
       },
     ]);
+    if (usarSaldoFavor) {
+      setUsarSaldoFavor(false);
+      setMontoSaldoAplicar("");
+      setIncluirComplementoSaldo(true);
+      if (inscriptoPrincipal && inscriptoPrincipal.saldoPendiente > 0) {
+        setMontoPrincipal(String(Math.trunc(inscriptoPrincipal.saldoPendiente)));
+      }
+    }
     setHermanoEncontrado(null);
     setDniHermano("");
     setMostrarBuscarHermano(false);
@@ -273,6 +389,36 @@ export default function FamiliaPagosForm() {
     return acc + (Number.isFinite(n) ? n : 0);
   }, 0);
   const montoTotalTransferido = montoPrinValido + montoHermanosTotal;
+
+  // Cálculo reactivo cuando el participante elige aplicar saldo a favor
+  const usarSaldoActivo =
+    usarSaldoFavor &&
+    hermanos.length === 0 &&
+    Boolean(disponibilidadSaldo?.tieneSaldoDisponible);
+  const montoSaldoNum = Number(montoSaldoAplicar);
+  const montoSaldoValido =
+    usarSaldoActivo && Number.isFinite(montoSaldoNum) && montoSaldoNum > 0
+      ? Math.trunc(montoSaldoNum)
+      : 0;
+  const montoComplementoSaldoValido =
+    usarSaldoActivo && incluirComplementoSaldo && montoPrinValido > 0
+      ? Math.trunc(montoPrinValido)
+      : 0;
+  const desgloseSaldo =
+    usarSaldoActivo && inscriptoPrincipal && disponibilidadSaldo
+      ? calcularDesglosePagoConSaldo({
+          deudaActual: deudaVigentePrincipal,
+          saldoAplicableMaximo: disponibilidadSaldo.saldoAplicableMaximo,
+          montoSaldoSolicitado: montoSaldoValido,
+          montoComplementoSolicitado: montoComplementoSaldoValido,
+        })
+      : null;
+  const requiereComprobanteActual = usarSaldoActivo
+    ? Boolean(desgloseSaldo?.requiereComprobante)
+    : true;
+  const totalCombinadoSaldo = usarSaldoActivo
+    ? montoSaldoValido + montoComplementoSaldoValido
+    : montoTotalTransferido;
 
   // ─── Renderizado de Avisos de Pagos Pendientes y Rechazados ──────────────────
   const renderAvisosParticipante = (ins: InscriptoEncontrado) => {
@@ -368,6 +514,265 @@ export default function FamiliaPagosForm() {
 
     if (!inscriptoPrincipal || !confirmadoPrincipal) {
       setErrorEnvio("Debés confirmar al participante principal.");
+      return;
+    }
+
+    // ─── Rama A: Solicitud con Saldo a Favor (100% saldo o saldo + complemento) ──
+    if (usarSaldoActivo && disponibilidadSaldo) {
+      if (
+        montoSaldoAplicar.trim() === "" ||
+        !Number.isFinite(montoSaldoNum) ||
+        !Number.isInteger(montoSaldoNum) ||
+        montoSaldoNum <= 0
+      ) {
+        setErrorEnvio(
+          "Ingresá un monto entero positivo válido de saldo a favor a aplicar (sin centavos).",
+        );
+        return;
+      }
+
+      if (montoSaldoNum > disponibilidadSaldo.saldoAplicableMaximo) {
+        setErrorEnvio(
+          `El saldo a aplicar no puede superar el máximo disponible (${formatPrecio(disponibilidadSaldo.saldoAplicableMaximo)}).`,
+        );
+        return;
+      }
+
+      const complementoFinal = incluirComplementoSaldo ? montoPrinNum : 0;
+      if (incluirComplementoSaldo) {
+        if (
+          montoPrincipal.trim() === "" ||
+          !Number.isFinite(complementoFinal) ||
+          !Number.isInteger(complementoFinal) ||
+          complementoFinal <= 0 ||
+          complementoFinal > MAX_MONTO_PARTICIPANTE
+        ) {
+          setErrorEnvio(
+            "El monto complementario a abonar debe ser un número entero positivo válido (sin centavos).",
+          );
+          return;
+        }
+      }
+
+      if (montoSaldoNum + complementoFinal > deudaVigentePrincipal) {
+        setErrorEnvio(
+          `La suma del saldo a aplicar (${formatPrecio(montoSaldoNum)}) y el complemento (${formatPrecio(complementoFinal)}) supera la deuda actual del campamento (${formatPrecio(deudaVigentePrincipal)}).`,
+        );
+        return;
+      }
+
+      if (complementoFinal > 0) {
+        if (esEfectivo && !recibidoPor.trim()) {
+          setErrorEnvio("Para pagos en efectivo, debés indicar quién recibió el dinero.");
+          return;
+        }
+        if (!comprobante) {
+          setErrorEnvio(
+            esEfectivo
+              ? "Debés adjuntar una foto del recibo en papel por el monto complementario."
+              : "Debés adjuntar el comprobante de la transferencia por el monto complementario.",
+          );
+          return;
+        }
+        const clientFileErr = validarArchivoCliente(comprobante);
+        if (clientFileErr) {
+          setErrorArchivo(clientFileErr);
+          setErrorEnvio(clientFileErr);
+          return;
+        }
+      }
+
+      submittingLockRef.current = true;
+      setFaseEnvio("preparando");
+
+      startSubmit(async () => {
+        try {
+          // Clave de idempotencia estable ante doble clic o reintentos de red de la misma operación
+          const attemptFp = `${inscriptoPrincipal.dni}:${montoSaldoNum}:${complementoFinal}:${esEfectivo}:${recibidoPor.trim()}:${comprobante?.name ?? ""}:${comprobante?.size ?? 0}`;
+          if (saldoAttemptIdempotencyRef.current?.fingerprint !== attemptFp) {
+            const rand =
+              typeof globalThis.crypto?.randomUUID === "function"
+                ? globalThis.crypto.randomUUID()
+                : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+            saldoAttemptIdempotencyRef.current = {
+              fingerprint: attemptFp,
+              key: `fam-saldo:${rand}`,
+            };
+          }
+          const idemKey = saldoAttemptIdempotencyRef.current.key;
+
+          if (complementoFinal === 0) {
+            // 100% con saldo (o solo aplicación de saldo sin transferencia): sin subida de archivo
+            setFaseEnvio("confirmando");
+            const res = await solicitarPagoSoloSaldoFamilia({
+              dni: inscriptoPrincipal.dni,
+              pagoToken: inscriptoPrincipal.pagoToken,
+              montoSaldo: montoSaldoNum,
+              telefono,
+              observaciones,
+              idempotencyKey: idemKey,
+            });
+
+            if (res.ok) {
+              saldoAttemptIdempotencyRef.current = null;
+    pendingSaldoUploadRetryRef.current = null;
+              setResumenExitoSaldo({
+                montoSaldo: montoSaldoNum,
+                montoComplemento: 0,
+                esEfectivo: false,
+              });
+              setExito(true);
+            } else {
+              setErrorEnvio(
+                res.error || "No se pudo registrar la solicitud de pago con saldo a favor.",
+              );
+            }
+            return;
+          }
+
+          // Combinado: saldo a favor + transferencia/efectivo con comprobante verificado
+          if (!comprobante) return;
+          let fileMeta: { sha256: string; cabeceraHex: string };
+          try {
+            fileMeta = await calcularHuellaYCabeceraArchivo(comprobante);
+          } catch {
+            setErrorEnvio(
+              "No se pudo leer el archivo seleccionado en tu navegador. Volvé a elegir el comprobante e intentá de nuevo.",
+            );
+            return;
+          }
+
+          const fullRetryFp = `${attemptFp}:${fileMeta.sha256}`;
+          if (pendingSaldoUploadRetryRef.current?.fingerprint === fullRetryFp) {
+            setFaseEnvio("confirmando");
+            const retryConfirmRes = await confirmarSolicitudPagoSaldoConComplemento(
+              pendingSaldoUploadRetryRef.current.uploadAuthToken,
+            );
+            if (retryConfirmRes.ok) {
+              saldoAttemptIdempotencyRef.current = null;
+              pendingSaldoUploadRetryRef.current = null;
+              setResumenExitoSaldo({
+                montoSaldo: montoSaldoNum,
+                montoComplemento: complementoFinal,
+                esEfectivo,
+              });
+              setExito(true);
+            } else {
+              setErrorEnvio(
+                retryConfirmRes.error ||
+                  "Ocurrió un error al confirmar la solicitud con saldo a favor. Intentá nuevamente.",
+              );
+            }
+            return;
+          }
+
+          const prepRes = await prepararSolicitudPagoSaldoConComplemento({
+            dni: inscriptoPrincipal.dni,
+            pagoToken: inscriptoPrincipal.pagoToken,
+            montoSaldo: montoSaldoNum,
+            montoComplemento: complementoFinal,
+            esEfectivo,
+            recibidoPor: esEfectivo ? recibidoPor.trim() : null,
+            telefono,
+            observaciones,
+            archivo: {
+              nombre: comprobante.name,
+              tamanoBytes: comprobante.size,
+              tipoDeclarado: comprobante.type || null,
+              sha256: fileMeta.sha256,
+              cabeceraHex: fileMeta.cabeceraHex,
+            },
+            idempotencyKey: idemKey,
+          });
+
+          if (prepRes.ok && prepRes.yaRegistrado) {
+            saldoAttemptIdempotencyRef.current = null;
+            pendingSaldoUploadRetryRef.current = null;
+            setResumenExitoSaldo({
+              montoSaldo: montoSaldoNum,
+              montoComplemento: complementoFinal,
+              esEfectivo,
+            });
+            setExito(true);
+            return;
+          }
+
+          if (
+            !prepRes.ok ||
+            !prepRes.signedUploadUrl ||
+            !prepRes.uploadAuthToken ||
+            !prepRes.contentType ||
+            !prepRes.extension
+          ) {
+            setErrorEnvio(
+              prepRes.error ||
+                "No se pudo autorizar el envío del comprobante complementario. Intentá nuevamente.",
+            );
+            return;
+          }
+
+          setFaseEnvio("subiendo");
+          const normalizedBlob = new File(
+            [comprobante],
+            `comprobante.${prepRes.extension}`,
+            { type: prepRes.contentType },
+          );
+          const uploadBody = new FormData();
+          uploadBody.append("cacheControl", "3600");
+          uploadBody.append("", normalizedBlob);
+
+          let uploadHttpOk = false;
+          try {
+            const uploadResp = await fetch(prepRes.signedUploadUrl, {
+              method: "PUT",
+              headers: { "x-upsert": "false" },
+              body: uploadBody,
+            });
+            uploadHttpOk = uploadResp.ok;
+          } catch {
+            uploadHttpOk = false;
+          }
+
+          if (!uploadHttpOk) {
+            setErrorEnvio(
+              "No se pudo subir el comprobante por un problema de conexión. Tu solicitud aún no fue registrada; volvé a intentar.",
+            );
+            return;
+          }
+
+          pendingSaldoUploadRetryRef.current = {
+            fingerprint: fullRetryFp,
+            uploadAuthToken: prepRes.uploadAuthToken,
+          };
+
+          setFaseEnvio("confirmando");
+          const confirmRes = await confirmarSolicitudPagoSaldoConComplemento(
+            prepRes.uploadAuthToken,
+          );
+          if (confirmRes.ok) {
+            saldoAttemptIdempotencyRef.current = null;
+            pendingSaldoUploadRetryRef.current = null;
+            setResumenExitoSaldo({
+              montoSaldo: montoSaldoNum,
+              montoComplemento: complementoFinal,
+              esEfectivo,
+            });
+            setExito(true);
+          } else {
+            setErrorEnvio(
+              confirmRes.error ||
+                "Ocurrió un error al confirmar la solicitud con saldo a favor. Intentá nuevamente.",
+            );
+          }
+        } catch {
+          setErrorEnvio(
+            "Se interrumpió la conexión durante el envío. Verificá el estado de cuenta antes de reintentar.",
+          );
+        } finally {
+          setFaseEnvio("idle");
+          submittingLockRef.current = false;
+        }
+      });
       return;
     }
 
@@ -606,6 +1011,11 @@ export default function FamiliaPagosForm() {
 
   // ─── Pantalla de Éxito ───────────────────────────────────────────────────────
   if (exito) {
+    const fueConSaldo = Boolean(resumenExitoSaldo);
+    const totalExito = resumenExitoSaldo
+      ? resumenExitoSaldo.montoSaldo + resumenExitoSaldo.montoComplemento
+      : montoTotalTransferido;
+
     return (
       <div className="mx-auto max-w-lg px-4 py-8">
         <div className="rounded-3xl border border-emerald-200 bg-white p-8 shadow-xl text-center space-y-6 animate-in fade-in zoom-in-95 duration-300">
@@ -615,37 +1025,74 @@ export default function FamiliaPagosForm() {
 
           <div>
             <h2 className="text-2xl font-black text-slate-900">
-              ¡Comprobante enviado correctamente! 📄
+              {fueConSaldo
+                ? resumenExitoSaldo!.montoComplemento > 0
+                  ? "¡Solicitud enviada correctamente!"
+                  : "¡Solicitud de uso de saldo enviada!"
+                : "¡Comprobante enviado correctamente! 📄"}
             </h2>
             <p className="mt-2 text-sm text-slate-600 leading-relaxed">
-              Tu pago quedó registrado como pendiente de verificación. El equipo de coordinación de tu etapa revisará el comprobante y actualizará tu saldo a la brevedad.
+              {fueConSaldo
+                ? "Tu solicitud quedó registrada en estado PENDIENTE. El equipo de administración/tesorería verificará tu saldo a favor" +
+                  (resumenExitoSaldo!.montoComplemento > 0 ? " y el comprobante adjunto" : "") +
+                  " antes de descontar el saldo y acreditar el pago del campamento."
+                : "Tu pago quedó registrado como pendiente de verificación. El equipo de coordinación de tu etapa revisará el comprobante y actualizará tu saldo a la brevedad."}
             </p>
           </div>
 
           <div className="rounded-2xl bg-slate-50 border border-slate-200 p-4 text-left space-y-3">
             <span className="text-[11px] uppercase tracking-wider font-bold text-slate-400 block">
-              Detalle del comprobante
+              {fueConSaldo ? "Detalle de la solicitud" : "Detalle del comprobante"}
             </span>
-            <div className="flex justify-between text-sm">
-              <span className="text-slate-600">
-                {inscriptoPrincipal?.apellido}, {inscriptoPrincipal?.nombre} ({inscriptoPrincipal?.etapa})
-              </span>
-              <span className="font-bold text-emerald-700">{formatPrecio(montoPrinValido)}</span>
-            </div>
-            {hermanos.map((h) => (
-              <div key={h.dni} className="flex justify-between text-sm">
-                <span className="text-slate-600">
-                  {h.inscripto.apellido}, {h.inscripto.nombre} ({h.inscripto.etapa})
-                </span>
-                <span className="font-bold text-emerald-700">
-                  {formatPrecio(Number(h.monto) || 0)}
-                </span>
-              </div>
-            ))}
+            {fueConSaldo && resumenExitoSaldo ? (
+              <>
+                <div className="text-sm font-bold text-slate-800">
+                  {inscriptoPrincipal?.apellido}, {inscriptoPrincipal?.nombre} (
+                  {inscriptoPrincipal?.etapa} · {inscriptoPrincipal?.destino})
+                </div>
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-600">Saldo a favor a aplicar:</span>
+                  <span className="font-bold text-emerald-700">
+                    {formatPrecio(resumenExitoSaldo.montoSaldo)}
+                  </span>
+                </div>
+                {resumenExitoSaldo.montoComplemento > 0 && (
+                  <div className="flex justify-between text-sm">
+                    <span className="text-slate-600">
+                      {resumenExitoSaldo.esEfectivo
+                        ? "Complemento en efectivo:"
+                        : "Transferencia complementaria:"}
+                    </span>
+                    <span className="font-bold text-sky-700">
+                      {formatPrecio(resumenExitoSaldo.montoComplemento)}
+                    </span>
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="flex justify-between text-sm">
+                  <span className="text-slate-600">
+                    {inscriptoPrincipal?.apellido}, {inscriptoPrincipal?.nombre} ({inscriptoPrincipal?.etapa})
+                  </span>
+                  <span className="font-bold text-emerald-700">{formatPrecio(montoPrinValido)}</span>
+                </div>
+                {hermanos.map((h) => (
+                  <div key={h.dni} className="flex justify-between text-sm">
+                    <span className="text-slate-600">
+                      {h.inscripto.apellido}, {h.inscripto.nombre} ({h.inscripto.etapa})
+                    </span>
+                    <span className="font-bold text-emerald-700">
+                      {formatPrecio(Number(h.monto) || 0)}
+                    </span>
+                  </div>
+                ))}
+              </>
+            )}
             <hr className="border-slate-200" />
             <div className="flex justify-between text-base font-black text-slate-900">
               <span>Total informado:</span>
-              <span className="text-emerald-700">{formatPrecio(montoTotalTransferido)}</span>
+              <span className="text-emerald-700">{formatPrecio(totalExito)}</span>
             </div>
           </div>
 
@@ -782,7 +1229,7 @@ export default function FamiliaPagosForm() {
                   </p>
                   <button
                     type="button"
-                    onClick={() => setConfirmadoPrincipal(true)}
+                    onClick={handleConfirmarPrincipal}
                     className="flex items-center gap-1.5 rounded-xl bg-[#009B4D] px-4 py-2 text-xs font-bold text-white shadow-xs hover:bg-[#007a3d] transition-colors cursor-pointer"
                   >
                     <CheckCircle2 className="h-3.5 w-3.5" />
@@ -816,6 +1263,10 @@ export default function FamiliaPagosForm() {
                 disabled={enviandoActivo}
                 onClick={() => {
                   setConfirmadoPrincipal(false);
+                  setDisponibilidadSaldo(null);
+                  setUsarSaldoFavor(false);
+                  setMontoSaldoAplicar("");
+                  setIncluirComplementoSaldo(true);
                 }}
                 className="text-xs font-semibold text-slate-500 hover:text-slate-800 underline disabled:opacity-40 cursor-pointer"
               >
@@ -824,6 +1275,23 @@ export default function FamiliaPagosForm() {
             </div>
 
             {inscriptoPrincipal && renderAvisosParticipante(inscriptoPrincipal)}
+
+            {disponibilidadSaldo && disponibilidadSaldo.solicitudesPendientes.length > 0 && (
+              <div className="flex items-start gap-2.5 rounded-xl border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-emerald-950 shadow-2xs">
+                <Clock className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" />
+                <div className="space-y-1">
+                  <p className="font-bold text-emerald-900">
+                    Tenés {disponibilidadSaldo.solicitudesPendientes.length} solicitud(es) de uso de
+                    saldo a favor en revisión por{" "}
+                    {formatPrecio(disponibilidadSaldo.montoSaldoPendienteTotal)}
+                  </p>
+                  <p className="text-emerald-800 leading-relaxed">
+                    El descuento del saldo y la acreditación del pago se aplicarán una vez que
+                    administración/tesorería la apruebe. No es necesario volver a enviarla.
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -1005,243 +1473,475 @@ export default function FamiliaPagosForm() {
         </section>
       )}
 
-      {/* ── PASO 3 & 4: Monto, Datos Bancarios y Comprobante ── */}
+      {/* ── PASO 3 & 4: Saldo a Favor, Monto, Datos Bancarios y Comprobante ── */}
       {confirmadoPrincipal && inscriptoPrincipal && (
         <form onSubmit={handleSubmitFinal} className="space-y-8 animate-in fade-in duration-300">
-          <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
-            <div className="flex items-center gap-2.5">
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
-                💵
-              </span>
-              <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                Forma de pago
-              </h2>
+          {/* ── Opción Saldo a Favor (visible solo si el participante confirmado posee saldo aplicable) ── */}
+          {cargandoSaldo && (
+            <div className="flex items-center gap-2 rounded-2xl border border-slate-200 bg-white px-4 py-3 text-xs text-slate-500">
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+              <span>Verificando si tenés saldo a favor aplicable…</span>
             </div>
+          )}
 
-            <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
-              <label className="flex items-center gap-3 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={esEfectivo}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    setEsEfectivo(checked);
-                    if (!checked) setRecibidoPor("");
-                  }}
-                  disabled={enviandoActivo}
-                  className="h-5 w-5 rounded-md border-slate-300 text-[#009B4D] focus:ring-[#009B4D] cursor-pointer"
-                />
-                <span className="text-sm font-semibold text-slate-800">
-                  ¿Es pago en efectivo?
-                </span>
-              </label>
+          {!cargandoSaldo &&
+            disponibilidadSaldo?.tieneSaldoDisponible &&
+            deudaVigentePrincipal > 0 && (
+              <section className="rounded-3xl border-2 border-emerald-300 bg-emerald-50/50 p-6 sm:p-7 shadow-xs space-y-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-600 text-white">
+                      <Wallet className="h-4 w-4" />
+                    </span>
+                    <div>
+                      <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                        Saldo a favor disponible
+                      </h2>
+                      <p className="text-xs text-emerald-900">
+                        Podés aplicar hasta{" "}
+                        <strong>{formatPrecio(disponibilidadSaldo.saldoAplicableMaximo)}</strong> a
+                        la cuota de Campamento {inscriptoPrincipal.destino} (adeudado:{" "}
+                        {formatPrecio(deudaVigentePrincipal)}).
+                      </p>
+                    </div>
+                  </div>
+                </div>
 
-              {esEfectivo && (
-                <div className="pt-2 border-t border-slate-200/80 space-y-1.5 animate-in fade-in duration-200">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    ¿Quién recibió el dinero? <span className="text-rose-500">*</span>
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    maxLength={120}
-                    placeholder="Ej: Facu, Vasco, Juampi, Facu Rojas..."
-                    value={recibidoPor}
-                    onChange={(e) => setRecibidoPor(e.target.value)}
-                    disabled={enviandoActivo}
-                    className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
-                  />
-                  <p className="text-xs text-slate-500">
-                    Escribí el nombre de la persona que recibió el dinero en mano.
+                {hermanos.length > 0 ? (
+                  <p className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
+                    El uso de saldo a favor se solicita de forma individual por participante. Quitá
+                    los hermanos/as del paso 2 si querés aplicar el saldo a favor en este envío.
                   </p>
-                </div>
-              )}
-            </div>
-          </section>
-
-          <section className="space-y-2">
-            {esEfectivo ? (
-              <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 sm:p-5 shadow-xs space-y-2">
-                <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-800">
-                  💵 Pago en efectivo
-                </h3>
-                <p className="text-sm text-slate-700 leading-relaxed">
-                  Entregá el dinero en mano a{" "}
-                  <strong className="text-slate-900">
-                    {recibidoPor.trim() || "quien recibió el dinero"}
-                  </strong>{" "}
-                  y solicitá el recibo o papel entregado como constancia.
-                </p>
-                <p className="text-xs text-slate-500">
-                  A continuación deberás adjuntar una foto nítida de dicho recibo en papel para que coordinación audite y apruebe el pago.
-                </p>
-              </div>
-            ) : (
-              <>
-                <div className="flex items-center gap-2 px-1">
-                  <HelpCircle className="h-4 w-4 text-emerald-700" />
-                  <span className="text-xs font-semibold text-slate-600">
-                    Verificá que la transferencia se haya realizado a la cuenta oficial de los campamentos:
-                  </span>
-                </div>
-                <BankCardCampamento />
-              </>
-            )}
-          </section>
-
-          {/* Paso 3: Asignación de Montos Enteros */}
-          <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
-            <div className="flex items-center gap-2.5">
-              <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
-                3
-              </span>
-              <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                {esEfectivo ? "Monto abonado en efectivo" : "Monto transferido"}
-              </h2>
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Monto a imputar a {inscriptoPrincipal.nombre} {inscriptoPrincipal.apellido} ($) *
-                </label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    min="1"
-                    max={MAX_MONTO_PARTICIPANTE}
-                    step="1"
-                    required
-                    disabled={enviandoActivo}
-                    value={montoPrincipal}
-                    onChange={(e) => setMontoPrincipal(e.target.value)}
-                    placeholder={`Saldo restante: ${inscriptoPrincipal.saldoPendiente}`}
-                    className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
-                  />
-                  {inscriptoPrincipal.saldoPendiente > 0 &&
-                    montoPrincipal !== String(Math.trunc(inscriptoPrincipal.saldoPendiente)) && (
-                      <button
-                        type="button"
+                ) : (
+                  <div className="space-y-4">
+                    <label className="flex items-center gap-3 rounded-2xl border border-emerald-200 bg-white p-4 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={usarSaldoFavor}
+                        onChange={(e) => handleToggleUsarSaldoFavor(e.target.checked)}
                         disabled={enviandoActivo}
-                        onClick={() =>
-                          setMontoPrincipal(String(Math.trunc(inscriptoPrincipal.saldoPendiente)))
-                        }
-                        className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-200 disabled:opacity-50 cursor-pointer"
-                      >
-                        Saldar total
-                      </button>
-                    )}
-                </div>
-              </div>
-
-              {hermanos.map((h) => (
-                <div key={h.dni}>
-                  <div className="flex items-center justify-between mb-1">
-                    <label className="block text-xs font-semibold text-slate-700">
-                      Monto a imputar a su hermano/a {h.inscripto.nombre} {h.inscripto.apellido} ($) *
+                        className="h-5 w-5 rounded-md border-slate-300 text-[#009B4D] focus:ring-[#009B4D] cursor-pointer"
+                      />
+                      <span className="text-sm font-bold text-slate-900">
+                        ¿Querés usar tu saldo a favor en este pago?
+                      </span>
                     </label>
-                    <button
-                      type="button"
-                      disabled={enviandoActivo}
-                      onClick={() => handleQuitarHermano(h.dni)}
-                      className="text-[11px] text-rose-600 hover:text-rose-800 font-medium disabled:opacity-40 cursor-pointer"
-                    >
-                      Quitar
-                    </button>
+
+                    {usarSaldoActivo && desgloseSaldo && (
+                      <div className="rounded-2xl border border-emerald-200 bg-white p-4 sm:p-5 space-y-4 animate-in fade-in duration-200">
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-bold text-slate-700">
+                              ¿Cuánto saldo a favor querés aplicar? ($) *
+                            </label>
+                            {montoSaldoAplicar !==
+                              String(disponibilidadSaldo.saldoAplicableMaximo) && (
+                              <button
+                                type="button"
+                                disabled={enviandoActivo}
+                                onClick={() =>
+                                  handleCambiarMontoSaldo(
+                                    String(disponibilidadSaldo.saldoAplicableMaximo),
+                                  )
+                                }
+                                className="rounded-lg bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-200 cursor-pointer"
+                              >
+                                Usar máximo ({formatPrecio(disponibilidadSaldo.saldoAplicableMaximo)})
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            type="number"
+                            min="1"
+                            max={disponibilidadSaldo.saldoAplicableMaximo}
+                            step="1"
+                            required
+                            disabled={enviandoActivo}
+                            value={montoSaldoAplicar}
+                            onChange={(e) => handleCambiarMontoSaldo(e.target.value)}
+                            className="w-full rounded-xl border border-emerald-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
+                          />
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Podés aplicar todo el saldo aplicable o una parte (números enteros).
+                          </p>
+                        </div>
+
+                        {/* Resumen automático del remanente */}
+                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-1.5 text-xs">
+                          <div className="flex justify-between text-slate-600">
+                            <span>Adeudado del campamento ({inscriptoPrincipal.destino}):</span>
+                            <span className="font-bold text-slate-800">
+                              {formatPrecio(deudaVigentePrincipal)}
+                            </span>
+                          </div>
+                          <div className="flex justify-between text-emerald-700">
+                            <span>Saldo a favor a aplicar:</span>
+                            <span className="font-bold">-{formatPrecio(montoSaldoValido)}</span>
+                          </div>
+                          <hr className="border-slate-200" />
+                          <div className="flex justify-between text-sm font-black text-slate-900">
+                            <span>Remanente restante del campamento:</span>
+                            <span
+                              className={
+                                desgloseSaldo.montoComplementoRecomendado === 0
+                                  ? "text-emerald-700"
+                                  : "text-amber-800"
+                              }
+                            >
+                              {formatPrecio(desgloseSaldo.montoComplementoRecomendado)}
+                            </span>
+                          </div>
+                        </div>
+
+                        {desgloseSaldo.montoComplementoRecomendado === 0 ? (
+                          <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-xs font-semibold text-emerald-900">
+                            ¡Tu saldo a favor cubre el 100% de la deuda restante! No necesitás
+                            realizar transferencia ni adjuntar comprobante.
+                          </div>
+                        ) : (
+                          <div className="space-y-2">
+                            <p className="text-xs font-bold text-slate-700">
+                              ¿Cómo querés enviar el remanente de{" "}
+                              {formatPrecio(desgloseSaldo.montoComplementoRecomendado)}?
+                            </p>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={enviandoActivo}
+                                onClick={() => {
+                                  setIncluirComplementoSaldo(true);
+                                  setMontoPrincipal(
+                                    String(desgloseSaldo.montoComplementoRecomendado),
+                                  );
+                                }}
+                                className={`rounded-xl border px-3 py-2.5 text-left text-xs font-bold transition-colors cursor-pointer ${
+                                  incluirComplementoSaldo
+                                    ? "border-emerald-600 bg-emerald-50 text-emerald-900"
+                                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                }`}
+                              >
+                                Pagar remanente ahora (transferencia o efectivo)
+                              </button>
+                              <button
+                                type="button"
+                                disabled={enviandoActivo}
+                                onClick={() => {
+                                  setIncluirComplementoSaldo(false);
+                                  setMontoPrincipal("0");
+                                  setEsEfectivo(false);
+                                  setRecibidoPor("");
+                                  setComprobante(null);
+                                  setErrorArchivo(null);
+                                }}
+                                className={`rounded-xl border px-3 py-2.5 text-left text-xs font-bold transition-colors cursor-pointer ${
+                                  !incluirComplementoSaldo
+                                    ? "border-emerald-600 bg-emerald-50 text-emerald-900"
+                                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                }`}
+                              >
+                                Solicitar solo el uso del saldo por ahora (sin comprobante)
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        <p className="text-[11px] text-slate-500 leading-relaxed">
+                          ℹ️ Por seguridad contable, el saldo no se descuenta de forma inmediata: tu
+                          solicitud ingresa en estado <strong>PENDIENTE</strong> hasta que
+                          administración/tesorería la verifique y apruebe.
+                        </p>
+                      </div>
+                    )}
                   </div>
-                  <div className="relative">
+                )}
+              </section>
+            )}
+
+          {(!usarSaldoActivo || incluirComplementoSaldo) && (
+            <>
+              <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
+                    💵
+                  </span>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                    {usarSaldoActivo ? "Forma de pago del remanente" : "Forma de pago"}
+                  </h2>
+                </div>
+
+                <div className="rounded-2xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+                  <label className="flex items-center gap-3 cursor-pointer select-none">
                     <input
-                      type="number"
-                      min="1"
-                      max={MAX_MONTO_PARTICIPANTE}
-                      step="1"
-                      required
+                      type="checkbox"
+                      checked={esEfectivo}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setEsEfectivo(checked);
+                        if (!checked) setRecibidoPor("");
+                      }}
                       disabled={enviandoActivo}
-                      value={h.monto}
-                      onChange={(e) => handleActualizarMontoHermano(h.dni, e.target.value)}
-                      placeholder={`Saldo restante: ${h.inscripto.saldoPendiente}`}
-                      className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
+                      className="h-5 w-5 rounded-md border-slate-300 text-[#009B4D] focus:ring-[#009B4D] cursor-pointer"
                     />
-                    {h.inscripto.saldoPendiente > 0 &&
-                      h.monto !== String(Math.trunc(h.inscripto.saldoPendiente)) && (
-                        <button
-                          type="button"
-                          disabled={enviandoActivo}
-                          onClick={() =>
-                            handleActualizarMontoHermano(
-                              h.dni,
-                              String(Math.trunc(h.inscripto.saldoPendiente)),
-                            )
-                          }
-                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-sky-100 px-2 py-0.5 text-[11px] font-bold text-sky-800 hover:bg-sky-200 disabled:opacity-50 cursor-pointer"
-                        >
-                          Saldar total
-                        </button>
-                      )}
+                    <span className="text-sm font-semibold text-slate-800">
+                      ¿Es pago en efectivo?
+                    </span>
+                  </label>
+
+                  {esEfectivo && (
+                    <div className="pt-2 border-t border-slate-200/80 space-y-1.5 animate-in fade-in duration-200">
+                      <label className="block text-xs font-semibold text-slate-700">
+                        ¿Quién recibió el dinero? <span className="text-rose-500">*</span>
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        maxLength={120}
+                        placeholder="Ej: Facu, Vasco, Juampi, Facu Rojas..."
+                        value={recibidoPor}
+                        onChange={(e) => setRecibidoPor(e.target.value)}
+                        disabled={enviandoActivo}
+                        className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20"
+                      />
+                      <p className="text-xs text-slate-500">
+                        Escribí el nombre de la persona que recibió el dinero en mano.
+                      </p>
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              <section className="space-y-2">
+                {esEfectivo ? (
+                  <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 sm:p-5 shadow-xs space-y-2">
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-emerald-800">
+                      💵 Pago en efectivo
+                    </h3>
+                    <p className="text-sm text-slate-700 leading-relaxed">
+                      Entregá el dinero en mano a{" "}
+                      <strong className="text-slate-900">
+                        {recibidoPor.trim() || "quien recibió el dinero"}
+                      </strong>{" "}
+                      y solicitá el recibo o papel entregado como constancia.
+                    </p>
+                    <p className="text-xs text-slate-500">
+                      A continuación deberás adjuntar una foto nítida de dicho recibo en papel para que coordinación audite y apruebe el pago.
+                    </p>
+                  </div>
+                ) : (
+                  <>
+                    <div className="flex items-center gap-2 px-1">
+                      <HelpCircle className="h-4 w-4 text-emerald-700" />
+                      <span className="text-xs font-semibold text-slate-600">
+                        Verificá que la transferencia se haya realizado a la cuenta oficial de los campamentos:
+                      </span>
+                    </div>
+                    <BankCardCampamento />
+                  </>
+                )}
+              </section>
+
+              {/* Paso 3: Asignación de Montos Enteros */}
+              <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
+                <div className="flex items-center gap-2.5">
+                  <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
+                    3
+                  </span>
+                  <h2 className="text-base sm:text-lg font-bold text-slate-900">
+                    {usarSaldoActivo
+                      ? esEfectivo
+                        ? "Monto complementario en efectivo"
+                        : "Monto de la transferencia complementaria"
+                      : esEfectivo
+                        ? "Monto abonado en efectivo"
+                        : "Monto transferido"}
+                  </h2>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {usarSaldoActivo
+                        ? `Remanente a abonar para ${inscriptoPrincipal.nombre} ${inscriptoPrincipal.apellido} ($) *`
+                        : `Monto a imputar a ${inscriptoPrincipal.nombre} ${inscriptoPrincipal.apellido} ($) *`}
+                    </label>
+                    <div className="relative">
+                      <input
+                        type="number"
+                        min="1"
+                        max={
+                          usarSaldoActivo
+                            ? Math.max(1, deudaVigentePrincipal - montoSaldoValido)
+                            : MAX_MONTO_PARTICIPANTE
+                        }
+                        step="1"
+                        required
+                        disabled={enviandoActivo}
+                        value={montoPrincipal}
+                        onChange={(e) => setMontoPrincipal(e.target.value)}
+                        placeholder={`Saldo restante: ${
+                          usarSaldoActivo
+                            ? Math.max(0, deudaVigentePrincipal - montoSaldoValido)
+                            : inscriptoPrincipal.saldoPendiente
+                        }`}
+                        className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
+                      />
+                      {!usarSaldoActivo &&
+                        inscriptoPrincipal.saldoPendiente > 0 &&
+                        montoPrincipal !== String(Math.trunc(inscriptoPrincipal.saldoPendiente)) && (
+                          <button
+                            type="button"
+                            disabled={enviandoActivo}
+                            onClick={() =>
+                              setMontoPrincipal(
+                                String(Math.trunc(inscriptoPrincipal.saldoPendiente)),
+                              )
+                            }
+                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-200 disabled:opacity-50 cursor-pointer"
+                          >
+                            Saldar total
+                          </button>
+                        )}
+                      {usarSaldoActivo &&
+                        desgloseSaldo &&
+                        desgloseSaldo.montoComplementoRecomendado > 0 &&
+                        montoPrincipal !== String(desgloseSaldo.montoComplementoRecomendado) && (
+                          <button
+                            type="button"
+                            disabled={enviandoActivo}
+                            onClick={() =>
+                              setMontoPrincipal(String(desgloseSaldo.montoComplementoRecomendado))
+                            }
+                            className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-800 hover:bg-emerald-200 disabled:opacity-50 cursor-pointer"
+                          >
+                            Completar remanente
+                          </button>
+                        )}
+                    </div>
+                  </div>
+
+                  {!usarSaldoActivo &&
+                    hermanos.map((h) => (
+                      <div key={h.dni}>
+                        <div className="flex items-center justify-between mb-1">
+                          <label className="block text-xs font-semibold text-slate-700">
+                            Monto a imputar a su hermano/a {h.inscripto.nombre}{" "}
+                            {h.inscripto.apellido} ($) *
+                          </label>
+                          <button
+                            type="button"
+                            disabled={enviandoActivo}
+                            onClick={() => handleQuitarHermano(h.dni)}
+                            className="text-[11px] text-rose-600 hover:text-rose-800 font-medium disabled:opacity-40 cursor-pointer"
+                          >
+                            Quitar
+                          </button>
+                        </div>
+                        <div className="relative">
+                          <input
+                            type="number"
+                            min="1"
+                            max={MAX_MONTO_PARTICIPANTE}
+                            step="1"
+                            required
+                            disabled={enviandoActivo}
+                            value={h.monto}
+                            onChange={(e) => handleActualizarMontoHermano(h.dni, e.target.value)}
+                            placeholder={`Saldo restante: ${h.inscripto.saldoPendiente}`}
+                            className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"
+                          />
+                          {h.inscripto.saldoPendiente > 0 &&
+                            h.monto !== String(Math.trunc(h.inscripto.saldoPendiente)) && (
+                              <button
+                                type="button"
+                                disabled={enviandoActivo}
+                                onClick={() =>
+                                  handleActualizarMontoHermano(
+                                    h.dni,
+                                    String(Math.trunc(h.inscripto.saldoPendiente)),
+                                  )
+                                }
+                                className="absolute right-2 top-1/2 -translate-y-1/2 rounded-lg bg-sky-100 px-2 py-0.5 text-[11px] font-bold text-sky-800 hover:bg-sky-200 disabled:opacity-50 cursor-pointer"
+                              >
+                                Saldar total
+                              </button>
+                            )}
+                        </div>
+                      </div>
+                    ))}
+
+                  <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between text-xs sm:text-sm">
+                    <span className="font-semibold text-slate-700">
+                      {usarSaldoActivo
+                        ? "Total combinado (saldo + remanente):"
+                        : esEfectivo
+                          ? "Monto total en efectivo:"
+                          : "Monto total de la transferencia:"}
+                    </span>
+                    <span className="text-base font-extrabold text-emerald-700">
+                      {formatPrecio(totalCombinadoSaldo)}
+                    </span>
                   </div>
                 </div>
-              ))}
+              </section>
+            </>
+          )}
 
-              <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 flex items-center justify-between text-xs sm:text-sm">
-                <span className="font-semibold text-slate-700">
-                  {esEfectivo ? "Monto total en efectivo:" : "Monto total de la transferencia:"}
-                </span>
-                <span className="text-base font-extrabold text-emerald-700">
-                  {formatPrecio(montoTotalTransferido)}
-                </span>
-              </div>
-            </div>
-          </section>
-
-          {/* Paso 4: Comprobante y Envío */}
+          {/* Paso 4: Comprobante (solo si corresponde) y Envío */}
           <section className="rounded-3xl border border-slate-200 bg-white p-6 sm:p-7 shadow-xs space-y-4">
             <div className="flex items-center gap-2.5">
               <span className="flex h-7 w-7 items-center justify-center rounded-full bg-emerald-100 text-xs font-black text-emerald-800">
                 4
               </span>
               <h2 className="text-base sm:text-lg font-bold text-slate-900">
-                {esEfectivo ? "Foto del recibo y Envío" : "Comprobante y Envío"}
+                {!requiereComprobanteActual
+                  ? "Contacto y Confirmación de Solicitud"
+                  : esEfectivo
+                    ? "Foto del recibo y Envío"
+                    : "Comprobante y Envío"}
               </h2>
             </div>
 
             <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  {esEfectivo
-                    ? "Foto del recibo en papel entregado (JPG, PNG, WEBP o PDF · máx. 10 MB) *"
-                    : "Adjuntar Comprobante (JPG, PNG, WEBP o PDF · máx. 10 MB) *"}
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    required
-                    disabled={enviandoActivo}
-                    accept={ACCEPT_COMPROBANTE}
-                    onChange={handleSeleccionarArchivo}
-                    className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-emerald-100 file:text-emerald-800 hover:file:bg-emerald-200 disabled:opacity-50 cursor-pointer"
-                  />
+              {requiereComprobanteActual && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    {esEfectivo
+                      ? "Foto del recibo en papel entregado (JPG, PNG, WEBP o PDF · máx. 10 MB) *"
+                      : "Adjuntar Comprobante (JPG, PNG, WEBP o PDF · máx. 10 MB) *"}
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      required
+                      disabled={enviandoActivo}
+                      accept={ACCEPT_COMPROBANTE}
+                      onChange={handleSeleccionarArchivo}
+                      className="w-full text-xs text-slate-500 file:mr-3 file:py-2 file:px-4 file:rounded-xl file:border-0 file:text-xs file:font-bold file:bg-emerald-100 file:text-emerald-800 hover:file:bg-emerald-200 disabled:opacity-50 cursor-pointer"
+                    />
+                  </div>
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Formatos soportados: JPG, JPEG, PNG, WEBP o PDF (hasta 10 MB).
+                  </p>
+
+                  {errorArchivo && (
+                    <p className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-rose-700">
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
+                      <span>{errorArchivo}</span>
+                    </p>
+                  )}
+
+                  {comprobante && !errorArchivo && (
+                    <p className="mt-1.5 text-[11px] text-emerald-700 flex items-center gap-1 font-medium">
+                      <FileCheck className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Archivo listo: <strong>{comprobante.name}</strong> (
+                        {formatTamanoArchivo(comprobante.size)})
+                      </span>
+                    </p>
+                  )}
                 </div>
-                <p className="mt-1 text-[11px] text-slate-400">
-                  Formatos soportados: JPG, JPEG, PNG, WEBP o PDF (hasta 10 MB).
-                </p>
-
-                {errorArchivo && (
-                  <p className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-rose-700">
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500" />
-                    <span>{errorArchivo}</span>
-                  </p>
-                )}
-
-                {comprobante && !errorArchivo && (
-                  <p className="mt-1.5 text-[11px] text-emerald-700 flex items-center gap-1 font-medium">
-                    <FileCheck className="h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      Archivo listo: <strong>{comprobante.name}</strong> ({formatTamanoArchivo(comprobante.size)})
-                    </span>
-                  </p>
-                )}
-              </div>
+              )}
 
               <div>
                 <label htmlFor="contacto-tel" className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1284,12 +1984,13 @@ export default function FamiliaPagosForm() {
                 <div className="flex items-center gap-2.5 rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs font-medium text-sky-900">
                   <Loader2 className="h-4 w-4 shrink-0 animate-spin text-sky-700" />
                   <span>
-                    {faseEnvio === "preparando" &&
-                      "Paso 1/3 · Validando datos y autorizando subida segura…"}
-                    {faseEnvio === "subiendo" &&
-                      "Paso 2/3 · Subiendo comprobante de forma directa al almacenamiento…"}
-                    {faseEnvio === "confirmando" &&
-                      "Paso 3/3 · Verificando integridad del archivo y registrando pago…"}
+                    {!requiereComprobanteActual
+                      ? "Registrando solicitud de aplicación de saldo a favor…"
+                      : faseEnvio === "preparando"
+                        ? "Paso 1/3 · Validando datos y autorizando subida segura…"
+                        : faseEnvio === "subiendo"
+                          ? "Paso 2/3 · Subiendo comprobante de forma directa al almacenamiento…"
+                          : "Paso 3/3 · Verificando integridad del archivo y registrando pago…"}
                   </span>
                 </div>
               )}
@@ -1303,16 +2004,33 @@ export default function FamiliaPagosForm() {
 
               <button
                 type="submit"
-                disabled={enviandoActivo || montoTotalTransferido <= 0 || !comprobante || Boolean(errorArchivo)}
+                disabled={
+                  enviandoActivo ||
+                  totalCombinadoSaldo <= 0 ||
+                  (requiereComprobanteActual && (!comprobante || Boolean(errorArchivo)))
+                }
                 className="flex w-full items-center justify-center gap-2 rounded-2xl bg-[#009B4D] py-3.5 text-sm font-bold text-white shadow-lg shadow-emerald-700/20 hover:bg-[#007a3d] transition-all disabled:opacity-50 cursor-pointer"
               >
                 {enviandoActivo ? (
                   <>
                     <Loader2 className="h-4 w-4 animate-spin" />
                     <span>
-                      {faseEnvio === "preparando" && "Autorizando envío…"}
-                      {faseEnvio === "subiendo" && "Subiendo comprobante…"}
-                      {(faseEnvio === "confirmando" || faseEnvio === "idle") && "Confirmando pago…"}
+                      {!requiereComprobanteActual
+                        ? "Enviando solicitud…"
+                        : faseEnvio === "preparando"
+                          ? "Autorizando envío…"
+                          : faseEnvio === "subiendo"
+                            ? "Subiendo comprobante…"
+                            : "Confirmando pago…"}
+                    </span>
+                  </>
+                ) : usarSaldoActivo ? (
+                  <>
+                    <Wallet className="h-4 w-4" />
+                    <span>
+                      {requiereComprobanteActual
+                        ? `Solicitar Pago con Saldo + Remanente (${formatPrecio(totalCombinadoSaldo)})`
+                        : `Solicitar Aplicación de Saldo (${formatPrecio(montoSaldoValido)})`}
                     </span>
                   </>
                 ) : (

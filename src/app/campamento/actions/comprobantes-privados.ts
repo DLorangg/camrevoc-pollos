@@ -205,3 +205,59 @@ export async function obtenerUrlFirmadaComprobanteAdminGeneral(
     };
   }
 }
+
+/**
+ * Emite una URL firmada temporal (120s) para el comprobante complementario de una
+ * solicitud de pago de campamento con saldo a favor (solo Admin General).
+ */
+export async function obtenerUrlFirmadaComprobanteSolicitudSaldo(
+  solicitudIdRaw: string,
+): Promise<ResultadoUrlFirmadaComprobante> {
+  try {
+    const isAdmin = await verificarAdminGeneralSession();
+    if (!isAdmin) {
+      return {
+        ok: false,
+        error: "Sesión administrativa no autorizada. Volvé a iniciar sesión.",
+      };
+    }
+
+    const solicitudId = normalizarPagoId(solicitudIdRaw);
+    if (!solicitudId) {
+      return {
+        ok: false,
+        error: "Identificador de solicitud inválido.",
+      };
+    }
+
+    const supabase = createCampamentoClient();
+
+    const { data: solicitud, error: solError } = await supabase
+      .from("solicitudes_pago_saldo")
+      .select("id, comprobante_url")
+      .eq("id", solicitudId)
+      .maybeSingle();
+
+    if (solError || !solicitud) {
+      return {
+        ok: false,
+        error: "No se pudo localizar la solicitud indicada.",
+      };
+    }
+
+    if (!solicitud.comprobante_url) {
+      return {
+        ok: false,
+        error: "Esta solicitud fue abonada íntegramente con saldo y no tiene comprobante adjunto.",
+      };
+    }
+
+    return await emitirUrlFirmadaDesdeReferencia(supabase, solicitud.comprobante_url);
+  } catch (err) {
+    console.error("[obtenerUrlFirmadaComprobanteSolicitudSaldo] Error:", err);
+    return {
+      ok: false,
+      error: "Ocurrió un error al solicitar el comprobante.",
+    };
+  }
+}

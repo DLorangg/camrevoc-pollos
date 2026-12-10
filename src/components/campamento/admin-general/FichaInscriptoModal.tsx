@@ -11,12 +11,15 @@ import {
   XCircle,
   Users,
 } from "lucide-react";
-import type { InscriptoAdminGeneral } from "@/types/campamento";
+import type { InscriptoAdminGeneral, ResumenSaldoPersona } from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
 import VerComprobanteButton from "@/components/campamento/VerComprobanteButton";
+import SaldoPersonaPanel from "./SaldoPersonaPanel";
 
 interface FichaInscriptoModalProps {
   inscripto: InscriptoAdminGeneral | null;
+  saldoResumen?: ResumenSaldoPersona | null;
+  saldosMigracionPendiente?: boolean;
   onClose: () => void;
   onSelectOtroInscripto?: (inscriptoId: string) => void;
 }
@@ -29,6 +32,8 @@ const fmtFecha = new Intl.DateTimeFormat("es-AR", {
 
 export default function FichaInscriptoModal({
   inscripto,
+  saldoResumen = null,
+  saldosMigracionPendiente = false,
   onClose,
   onSelectOtroInscripto,
 }: FichaInscriptoModalProps) {
@@ -252,13 +257,21 @@ export default function FichaInscriptoModal({
                           ? "border-emerald-200 bg-white"
                           : p.estado === "RECHAZADO"
                           ? "border-rose-200 bg-rose-50/50"
+                          : p.estado === "REVERTIDO"
+                          ? "border-slate-200 bg-slate-50/80"
                           : "border-amber-200 bg-amber-50/40"
                       }`}
                     >
                       {/* Cabecera del pago */}
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
-                          <span className="text-base font-black text-slate-900">
+                          <span
+                            className={`text-base font-black ${
+                              p.estado === "REVERTIDO"
+                                ? "text-slate-400 line-through"
+                                : "text-slate-900"
+                            }`}
+                          >
                             {formatPrecio(Number(p.monto) || 0)}
                           </span>
                           {p.estado === "APROBADO" ? (
@@ -269,6 +282,10 @@ export default function FichaInscriptoModal({
                             <span className="inline-flex items-center gap-1 rounded-md bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-800">
                               <XCircle className="h-3 w-3" /> RECHAZADO
                             </span>
+                          ) : p.estado === "REVERTIDO" ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-bold text-slate-700">
+                              REVERTIDO
+                            </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-800">
                               <Clock className="h-3 w-3" /> EN REVISIÓN (PENDIENTE)
@@ -276,7 +293,12 @@ export default function FichaInscriptoModal({
                           )}
 
                           <span className="text-xs text-slate-500 font-medium">
-                            · {p.es_efectivo ? `💵 Efectivo (Recibió: ${p.recibido_por || "Coordinador"})` : "🏦 Transferencia"}
+                            ·{" "}
+                            {p.observaciones?.startsWith("[Saldo a favor")
+                              ? "💳 Saldo a favor"
+                              : p.es_efectivo
+                                ? `💵 Efectivo (Recibió: ${p.recibido_por || "Coordinador"})`
+                                : "🏦 Transferencia"}
                           </span>
                         </div>
 
@@ -295,6 +317,12 @@ export default function FichaInscriptoModal({
                       {p.estado === "RECHAZADO" && p.motivo_rechazo && (
                         <div className="rounded-xl border border-rose-300 bg-rose-100/60 p-2.5 text-xs text-rose-900 font-medium">
                           <strong>Motivo de rechazo:</strong> {p.motivo_rechazo}
+                        </div>
+                      )}
+
+                      {p.estado === "REVERTIDO" && p.motivo_rechazo && (
+                        <div className="rounded-xl border border-slate-300 bg-slate-100 p-2.5 text-xs text-slate-700 font-medium">
+                          <strong>Motivo de reversión:</strong> {p.motivo_rechazo}
                         </div>
                       )}
 
@@ -381,6 +409,14 @@ export default function FichaInscriptoModal({
                 })}
               </div>
             )}
+          </section>
+
+          {/* Saldo a Favor e Historial de Movimientos */}
+          <section className="space-y-3 border-t border-slate-200 pt-5">
+            <SaldoPersonaPanel
+              resumen={saldoResumen}
+              migracionPendiente={saldosMigracionPendiente}
+            />
           </section>
         </div>
 
