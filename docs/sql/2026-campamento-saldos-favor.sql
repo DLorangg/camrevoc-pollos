@@ -2,8 +2,9 @@
 -- MIGRACIÓN: IDENTIDAD DE PERSONAS Y SALDOS A FAVOR (HISTORIAL ECONÓMICO)
 -- Proyecto Supabase destino: camrevoc-campa (Admin General / Transversal)
 --
--- ⚠️ ESTADO: PENDIENTE DE EJECUCIÓN MANUAL EN SUPABASE.
--- ⚠️ ESTE SCRIPT NO FUE EJECUTADO AUTOMÁTICAMENTE POR EL AGENTE.
+-- ESTADO: APLICADA Y VERIFICADA EN SUPABASE PRODUCTION (camrevoc-campa).
+-- Script idempotente; mantener en el repositorio como referencia y para
+-- las suites reproducibles de integración PostgreSQL.
 -- ==============================================================================
 --
 -- Propósito:

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import {
   Wallet,
@@ -43,6 +43,13 @@ const fmtFecha = new Intl.DateTimeFormat("es-AR", {
   timeZone: "America/Argentina/Buenos_Aires",
 });
 
+function generarClaveIdempotenciaManual(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `manual:${crypto.randomUUID()}`;
+  }
+  return `manual:${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
 export default function SaldoPersonaPanel({
   resumen,
   migracionPendiente = false,
@@ -54,6 +61,7 @@ export default function SaldoPersonaPanel({
 
   // Formulario de nuevo movimiento (crédito o débito)
   const [modoFormulario, setModoFormulario] = useState<TipoMovimientoSaldo | null>(null);
+  const [operacionIdempotencyKey, setOperacionIdempotencyKey] = useState<string | null>(null);
   const [importe, setImporte] = useState("");
   const [concepto, setConcepto] = useState("");
   const [categoria, setCategoria] = useState<CategoriaMovimientoSaldo>("OTRO");
@@ -65,6 +73,7 @@ export default function SaldoPersonaPanel({
   const [motivoReversion, setMotivoReversion] = useState("");
 
   const [isPending, startTransition] = useTransition();
+  const submittingRef = useRef(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -121,7 +130,7 @@ export default function SaldoPersonaPanel({
 
   const handleSubmitMovimiento = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!modoFormulario || isPending) return;
+    if (!modoFormulario || isPending || submittingRef.current) return;
     setErrorMsg(null);
     setSuccessMsg(null);
 
@@ -137,30 +146,45 @@ export default function SaldoPersonaPanel({
       return;
     }
 
-    startTransition(async () => {
-      const res = await registrarMovimientoSaldoAction({
-        personaId: resumen.persona.id,
-        tipo: modoFormulario,
-        importe: importeNum,
-        concepto: concepto.trim(),
-        categoria,
-        responsable: responsable.trim() || "Admin General",
-        referenciaOrigen: referenciaOrigen.trim() || null,
-      });
+    // Reutilizar la misma clave durante reintentos de la misma operación (H-01)
+    const claveOperacion = operacionIdempotencyKey || generarClaveIdempotenciaManual();
+    if (!operacionIdempotencyKey) {
+      setOperacionIdempotencyKey(claveOperacion);
+    }
 
-      if (res.ok) {
-        setSuccessMsg(
-          modoFormulario === "CREDITO"
-            ? `Crédito de ${formatPrecio(importeNum)} acreditado correctamente.`
-            : `Débito de ${formatPrecio(importeNum)} registrado correctamente.`,
-        );
-        setModoFormulario(null);
-        setImporte("");
-        setConcepto("");
-        setReferenciaOrigen("");
-        router.refresh();
-      } else {
-        setErrorMsg(res.error || "No se pudo registrar el movimiento.");
+    submittingRef.current = true;
+    startTransition(async () => {
+      try {
+        const res = await registrarMovimientoSaldoAction({
+          personaId: resumen.persona.id,
+          tipo: modoFormulario,
+          importe: importeNum,
+          concepto: concepto.trim(),
+          categoria,
+          responsable: responsable.trim() || "Admin General",
+          referenciaOrigen: referenciaOrigen.trim() || null,
+          idempotencyKey: claveOperacion,
+        });
+
+        if (res.ok) {
+          setSuccessMsg(
+            res.alreadyExisted
+              ? "Este movimiento ya había sido registrado previamente (idempotencia confirmada)."
+              : modoFormulario === "CREDITO"
+              ? `Crédito de ${formatPrecio(importeNum)} acreditado correctamente.`
+              : `Débito de ${formatPrecio(importeNum)} registrado correctamente.`,
+          );
+          setModoFormulario(null);
+          setOperacionIdempotencyKey(null);
+          setImporte("");
+          setConcepto("");
+          setReferenciaOrigen("");
+          router.refresh();
+        } else {
+          setErrorMsg(res.error || "No se pudo registrar el movimiento.");
+        }
+      } finally {
+        submittingRef.current = false;
       }
     });
   };
@@ -210,7 +234,9 @@ export default function SaldoPersonaPanel({
             onClick={() => {
               setErrorMsg(null);
               setSuccessMsg(null);
-              setModoFormulario(modoFormulario === "CREDITO" ? null : "CREDITO");
+              const nextModo = modoFormulario === "CREDITO" ? null : "CREDITO";
+              setModoFormulario(nextModo);
+              setOperacionIdempotencyKey(nextModo ? generarClaveIdempotenciaManual() : null);
               setCategoria("OTRO");
             }}
             className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1.5 text-[11px] font-bold text-white hover:bg-emerald-700 cursor-pointer"
@@ -223,7 +249,9 @@ export default function SaldoPersonaPanel({
             onClick={() => {
               setErrorMsg(null);
               setSuccessMsg(null);
-              setModoFormulario(modoFormulario === "DEBITO" ? null : "DEBITO");
+              const nextModo = modoFormulario === "DEBITO" ? null : "DEBITO";
+              setModoFormulario(nextModo);
+              setOperacionIdempotencyKey(nextModo ? generarClaveIdempotenciaManual() : null);
               setCategoria("CAMPAMENTO");
             }}
             disabled={resumen.saldoDisponible <= 0}

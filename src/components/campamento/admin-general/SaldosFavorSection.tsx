@@ -1,11 +1,22 @@
 "use client";
 
-import { useMemo, useState } from "react";
-import { Wallet, Search, FileSpreadsheet, X, Eye } from "lucide-react";
-import type { ResumenSaldoPersona } from "@/types/campamento";
+import { useMemo, useState, useTransition } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import {
+  Wallet,
+  Search,
+  ExternalLink,
+  X,
+  Eye,
+  UserPlus,
+  AlertCircle,
+  Loader2,
+} from "lucide-react";
+import type { ResumenSaldoPersona, TipoErrorCargaSaldos } from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
+import { crearPersonaAdminGeneralAction } from "@/app/campamento/actions/saldos-actions";
 import SaldoPersonaPanel from "./SaldoPersonaPanel";
-import ImportadorRaviolesModal from "./ImportadorRaviolesModal";
 
 interface SaldosFavorSectionProps {
   resumenes: ResumenSaldoPersona[];
@@ -17,17 +28,56 @@ interface SaldosFavorSectionProps {
     saldoDisponibleTotal: number;
   };
   migracionPendiente?: boolean;
+  errorCarga?: string | null;
+  errorTipo?: TipoErrorCargaSaldos | null;
 }
 
 export default function SaldosFavorSection({
   resumenes,
   totalesGlobales,
   migracionPendiente = false,
+  errorCarga = null,
+  errorTipo = null,
 }: SaldosFavorSectionProps) {
+  const router = useRouter();
   const [busqueda, setBusqueda] = useState("");
   const [soloConSaldo, setSoloConSaldo] = useState(false);
   const [personaModalId, setPersonaModalId] = useState<string | null>(null);
-  const [mostrarImportador, setMostrarImportador] = useState(false);
+
+  // Modal de alta manual de persona sin inscripción (H-06)
+  const [mostrarNuevaPersona, setMostrarNuevaPersona] = useState(false);
+  const [nuevoDni, setNuevoDni] = useState("");
+  const [nuevoApellido, setNuevoApellido] = useState("");
+  const [nuevoNombre, setNuevoNombre] = useState("");
+  const [nuevaEtapaRef, setNuevaEtapaRef] = useState("");
+  const [errorNuevaPersona, setErrorNuevaPersona] = useState<string | null>(null);
+  const [isCreatingPersona, startCreatePersona] = useTransition();
+
+  const handleCrearPersona = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isCreatingPersona) return;
+    setErrorNuevaPersona(null);
+
+    startCreatePersona(async () => {
+      const res = await crearPersonaAdminGeneralAction({
+        dni: nuevoDni,
+        apellido: nuevoApellido,
+        nombre: nuevoNombre,
+        etapaReferencia: nuevaEtapaRef.trim() || null,
+      });
+
+      if (res.ok) {
+        setNuevoDni("");
+        setNuevoApellido("");
+        setNuevoNombre("");
+        setNuevaEtapaRef("");
+        setMostrarNuevaPersona(false);
+        router.refresh();
+      } else {
+        setErrorNuevaPersona(res.error || "No se pudo registrar la persona.");
+      }
+    });
+  };
 
   const filtrados = useMemo(() => {
     const q = busqueda.trim().toLowerCase();
@@ -52,6 +102,25 @@ export default function SaldosFavorSection({
 
   return (
     <section className="space-y-5">
+      {errorCarga && !migracionPendiente && (
+        <div
+          role="alert"
+          className="rounded-2xl border border-rose-300 bg-rose-50 p-4 text-xs text-rose-950 space-y-1"
+        >
+          <div className="flex items-center gap-2 font-bold text-rose-900">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>
+              Error al cargar saldos a favor
+              {errorTipo ? ` (${errorTipo})` : ""}
+            </span>
+          </div>
+          <p>{errorCarga}</p>
+          <p className="text-[11px] text-rose-800">
+            Por seguridad contable no se muestran saldos parciales. Recargá la página o verificá el estado de la base de datos.
+          </p>
+        </div>
+      )}
+
       {migracionPendiente && (
         <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950">
           <p className="font-bold">Migración SQL de saldos a favor pendiente</p>
@@ -92,19 +161,31 @@ export default function SaldosFavorSection({
             -{formatPrecio(totalesGlobales.totalDebitos)}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs flex flex-col justify-between">
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs flex flex-col justify-between gap-2">
           <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-            Importación masiva
+            Acciones rápidas
           </span>
-          <button
-            type="button"
-            onClick={() => setMostrarImportador(true)}
-            disabled={migracionPendiente}
-            className="mt-2 inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
-          >
-            <FileSpreadsheet className="h-4 w-4" />
-            Importar Ravioles (CSV)
-          </button>
+          <div className="flex flex-col gap-1.5">
+            <Link
+              href="/ravioles/admin"
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-bold text-white hover:bg-emerald-700"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Admin Ravioles (Importador)
+            </Link>
+            <button
+              type="button"
+              onClick={() => {
+                setErrorNuevaPersona(null);
+                setMostrarNuevaPersona(true);
+              }}
+              disabled={migracionPendiente || Boolean(errorCarga)}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+            >
+              <UserPlus className="h-3.5 w-3.5" />
+              Nueva persona
+            </button>
+          </div>
         </div>
       </div>
 
@@ -245,9 +326,129 @@ export default function SaldosFavorSection({
         </div>
       )}
 
-      {/* Modal Importador de Ravioles */}
-      {mostrarImportador && (
-        <ImportadorRaviolesModal onClose={() => setMostrarImportador(false)} />
+      {/* Modal Alta Manual de Persona sin Inscripción (H-06) */}
+      {mostrarNuevaPersona && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 p-3 sm:p-4 backdrop-blur-xs"
+          role="presentation"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !isCreatingPersona) setMostrarNuevaPersona(false);
+          }}
+        >
+          <form
+            onSubmit={handleCrearPersona}
+            className="w-full max-w-md rounded-3xl border border-slate-200 bg-white p-5 sm:p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-black text-slate-900">Registrar nueva persona</h3>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  Crea una identidad en <code>personas</code> para gestionar saldos a favor sin
+                  requerir inscripción activa en Campamentos 2027.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMostrarNuevaPersona(false)}
+                disabled={isCreatingPersona}
+                className="flex h-8 w-8 items-center justify-center rounded-xl bg-slate-100 text-slate-500 hover:bg-slate-200 cursor-pointer"
+                aria-label="Cerrar"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {errorNuevaPersona && (
+              <div
+                role="alert"
+                className="flex items-center gap-2 rounded-xl border border-rose-200 bg-rose-50 p-2.5 text-xs font-semibold text-rose-800"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{errorNuevaPersona}</span>
+              </div>
+            )}
+
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="mb-1 block font-bold text-slate-700">DNI (7 a 9 dígitos) *</label>
+                <input
+                  type="text"
+                  required
+                  value={nuevoDni}
+                  onChange={(e) => setNuevoDni(e.target.value)}
+                  disabled={isCreatingPersona}
+                  placeholder="Ej: 40123456"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block font-bold text-slate-700">Apellido *</label>
+                  <input
+                    type="text"
+                    required
+                    value={nuevoApellido}
+                    onChange={(e) => setNuevoApellido(e.target.value)}
+                    disabled={isCreatingPersona}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-bold text-slate-700">Nombre *</label>
+                  <input
+                    type="text"
+                    required
+                    value={nuevoNombre}
+                    onChange={(e) => setNuevoNombre(e.target.value)}
+                    disabled={isCreatingPersona}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="mb-1 block font-bold text-slate-700">
+                  Etapa de referencia (opcional)
+                </label>
+                <input
+                  type="text"
+                  value={nuevaEtapaRef}
+                  onChange={(e) => setNuevaEtapaRef(e.target.value)}
+                  disabled={isCreatingPersona}
+                  placeholder="Ej: Animadores · 4ta Etapa"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs text-slate-900 focus:border-emerald-600 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setMostrarNuevaPersona(false)}
+                disabled={isCreatingPersona}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={isCreatingPersona}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white hover:bg-emerald-700 cursor-pointer disabled:opacity-50"
+              >
+                {isCreatingPersona ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Guardando…
+                  </>
+                ) : (
+                  <>
+                    <UserPlus className="h-3.5 w-3.5" />
+                    Registrar persona
+                  </>
+                )}
+              </button>
+            </div>
+          </form>
+        </div>
       )}
     </section>
   );

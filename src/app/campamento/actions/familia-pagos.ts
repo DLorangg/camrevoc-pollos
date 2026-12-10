@@ -8,6 +8,11 @@ import {
   type TrustedClientIpResolution,
   type TrustedIpResolutionReason,
 } from "@/lib/campamento/trusted-ip";
+import {
+  calcularSaldoAplicableMaximo,
+  validarMontosSolicitudPagoSaldo,
+} from "@/lib/campamento/pagos-saldo";
+import type { DisponibilidadSaldoCampamentoDTO } from "@/types/campamento";
 
 // ─── Constantes de Seguridad, Tokens, Rate Limiting e Idempotencia ──────────
 
@@ -2696,4 +2701,882 @@ async function compensarArchivoHuerfanoStorage(
     );
     return { ok: false, error: "STORAGE_REMOVE_EXCEPTION" };
   }
+}
+
+// ─── Solicitudes Familiares de Pago con Saldo a Favor (Migración 9) ─────────
+
+const FAMILIA_SALDO_UPLOAD_AUTH_DOMAIN = "campa_familia_saldo_upload_auth";
+const FAMILIA_SALDO_UPLOAD_AUTH_VERSION = "v1";
+const FAMILIA_SALDO_UPLOAD_AUTH_TTL_MS = 15 * 60 * 1000; // 15 minutos
+const SALDOS_PAGE_SIZE = 1000;
+const SALDOS_MAX_PAGES = 100;
+
+export interface ConsultarDisponibilidadSaldoResult {
+  ok: boolean;
+  error?: string;
+  migracionPendiente?: boolean;
+  disponibilidad?: DisponibilidadSaldoCampamentoDTO;
+}
+
+export interface SolicitarPagoSoloSaldoInput {
+  dni: string;
+  pagoToken: string;
+  montoSaldo: number;
+  telefono?: string | null;
+  observaciones?: string | null;
+  idempotencyKey?: string | null;
+}
+
+export interface SolicitarPagoSoloSaldoResult {
+  ok: boolean;
+  error?: string;
+  yaRegistrado?: boolean;
+}
+
+export interface PrepararSolicitudPagoSaldoComplementoInput {
+  dni: string;
+  pagoToken: string;
+  montoSaldo: number;
+  montoComplemento: number;
+  esEfectivo: boolean;
+  recibidoPor?: string | null;
+  telefono?: string | null;
+  observaciones?: string | null;
+  archivo: ArchivoComprobanteMetadataInput;
+  idempotencyKey?: string | null;
+}
+
+export interface PrepararSolicitudPagoSaldoComplementoResult {
+  ok: boolean;
+  error?: string;
+  yaRegistrado?: boolean;
+  signedUploadUrl?: string;
+  uploadAuthToken?: string;
+  contentType?: FormatoComprobantePermitido["contentType"];
+  extension?: FormatoComprobantePermitido["ext"];
+}
+
+export interface ConfirmarSolicitudPagoSaldoComplementoResult {
+  ok: boolean;
+  error?: string;
+  yaRegistrado?: boolean;
+}
+
+interface FamiliaSaldoUploadAuthPayload {
+  idempotencyKey: string;
+  dni: string;
+  montoSaldo: number;
+  montoComplemento: number;
+  esEfectivo: boolean;
+  recibidoPor: string | null;
+  telefono: string | null;
+  observaciones: string | null;
+  filePath: string;
+  fileSha256: string;
+  sizeBytes: number;
+  contentType: FormatoComprobantePermitido["contentType"];
+  ext: FormatoComprobantePermitido["ext"];
+  iat: number;
+  exp: number;
+}
+
+function esErrorTablaMigracionPendiente(error: { code?: string; message?: string } | null | undefined): boolean {
+  const code = String(error?.code || "").toUpperCase();
+  const msg = String(error?.message || "").toLowerCase();
+  return (
+    code === "42P01" ||
+    code === "PGRST205" ||
+    code === "42883" ||
+    code === "PGRST202" ||
+    msg.includes("does not exist") ||
+    msg.includes("could not find the table") ||
+    msg.includes("could not find the function")
+  );
+}
+
+function signFamiliaSaldoUploadAuthToken(
+  payload: FamiliaSaldoUploadAuthPayload,
+  secret: string,
+): string {
+  const payloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const signatureB64 = computeDomainHmacB64Url(
+    FAMILIA_SALDO_UPLOAD_AUTH_DOMAIN,
+    FAMILIA_SALDO_UPLOAD_AUTH_VERSION,
+    payloadB64,
+    secret,
+  );
+  return `${payloadB64}.${signatureB64}`;
+}
+
+function verifyFamiliaSaldoUploadAuthToken(
+  rawToken: unknown,
+  nowMs: number = getEffectiveNowMs(),
+): { valid: true; payload: FamiliaSaldoUploadAuthPayload } | { valid: false } {
+  if (typeof rawToken !== "string" || rawToken.length === 0 || rawToken.length > 8192) {
+    return { valid: false };
+  }
+  const secret = getCampaSecret();
+  if (!secret) return { valid: false };
+
+  const parts = rawToken.split(".");
+  if (parts.length !== 2) return { valid: false };
+  const [payloadB64, signatureB64] = parts;
+  if (
+    !payloadB64 ||
+    !signatureB64 ||
+    !BASE64URL_REGEX.test(payloadB64) ||
+    !BASE64URL_REGEX.test(signatureB64)
+  ) {
+    return { valid: false };
+  }
+
+  const expectedSigB64 = computeDomainHmacB64Url(
+    FAMILIA_SALDO_UPLOAD_AUTH_DOMAIN,
+    FAMILIA_SALDO_UPLOAD_AUTH_VERSION,
+    payloadB64,
+    secret,
+  );
+  const a = Buffer.from(signatureB64, "utf8");
+  const b = Buffer.from(expectedSigB64, "utf8");
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { valid: false };
+  }
+
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(payloadB64, "base64url").toString("utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return { valid: false };
+    }
+    const r = parsed as Record<string, unknown>;
+    const dni = normalizarDniEstricto(r.dni);
+    if (
+      !dni ||
+      typeof r.idempotencyKey !== "string" ||
+      r.idempotencyKey.length < 8 ||
+      r.idempotencyKey.length > 160 ||
+      typeof r.montoSaldo !== "number" ||
+      !Number.isInteger(r.montoSaldo) ||
+      r.montoSaldo <= 0 ||
+      r.montoSaldo > MAX_MONTO_POR_PARTICIPANTE ||
+      typeof r.montoComplemento !== "number" ||
+      !Number.isInteger(r.montoComplemento) ||
+      r.montoComplemento <= 0 ||
+      r.montoComplemento > MAX_MONTO_POR_PARTICIPANTE ||
+      typeof r.esEfectivo !== "boolean" ||
+      (r.recibidoPor !== null && typeof r.recibidoPor !== "string") ||
+      (r.telefono !== null && typeof r.telefono !== "string") ||
+      (r.observaciones !== null && typeof r.observaciones !== "string") ||
+      typeof r.filePath !== "string" ||
+      !AUTHORIZED_STORAGE_PATH_REGEX.test(r.filePath) ||
+      typeof r.fileSha256 !== "string" ||
+      !HEX_SHA256_REGEX.test(r.fileSha256) ||
+      typeof r.sizeBytes !== "number" ||
+      !Number.isInteger(r.sizeBytes) ||
+      r.sizeBytes < MIN_COMPROBANTE_BYTES ||
+      r.sizeBytes > MAX_COMPROBANTE_BYTES ||
+      (r.contentType !== "image/jpeg" &&
+        r.contentType !== "image/png" &&
+        r.contentType !== "image/webp" &&
+        r.contentType !== "application/pdf") ||
+      (r.ext !== "jpg" && r.ext !== "png" && r.ext !== "webp" && r.ext !== "pdf") ||
+      typeof r.iat !== "number" ||
+      typeof r.exp !== "number" ||
+      !Number.isFinite(r.iat) ||
+      !Number.isFinite(r.exp) ||
+      r.iat > nowMs + FAMILIA_PAGO_TOKEN_FUTURE_SKEW_MS ||
+      nowMs >= r.exp ||
+      r.exp - r.iat > FAMILIA_SALDO_UPLOAD_AUTH_TTL_MS
+    ) {
+      return { valid: false };
+    }
+
+    return {
+      valid: true,
+      payload: {
+        idempotencyKey: r.idempotencyKey,
+        dni,
+        montoSaldo: r.montoSaldo,
+        montoComplemento: r.montoComplemento,
+        esEfectivo: r.esEfectivo,
+        recibidoPor: r.recibidoPor,
+        telefono: r.telefono,
+        observaciones: r.observaciones,
+        filePath: r.filePath,
+        fileSha256: r.fileSha256,
+        sizeBytes: r.sizeBytes,
+        contentType: r.contentType,
+        ext: r.ext,
+        iat: r.iat,
+        exp: r.exp,
+      },
+    };
+  } catch {
+    return { valid: false };
+  }
+}
+
+function mapearErrorCrearSolicitudSaldoRpc(
+  errorCode: string | null | undefined,
+  saldoDisponible?: number,
+  deudaActual?: number,
+): string {
+  switch (errorCode) {
+    case "INSCRIPTO_NOT_FOUND":
+      return "No encontramos una inscripción activa para el DNI indicado.";
+    case "INSCRIPTO_DADO_DE_BAJA":
+      return "Esta inscripción fue dada de baja y no admite nuevos pagos.";
+    case "PERSONA_NOT_LINKED":
+      return "No se encontró saldo a favor vinculado a este DNI.";
+    case "NO_SALDO_DISPONIBLE":
+      return "No tenés saldo a favor disponible para aplicar en este momento.";
+    case "INSUFFICIENT_BALANCE":
+      return typeof saldoDisponible === "number"
+        ? `El importe solicitado supera el saldo disponible para aplicar ($${saldoDisponible.toLocaleString("es-AR")}).`
+        : "El importe solicitado supera tu saldo a favor disponible.";
+    case "CAMPAMENTO_YA_PAGADO":
+      return "La cuota del campamento ya se encuentra cubierta en su totalidad.";
+    case "EXCEEDS_CAMPAMENTO_DEBT":
+      return typeof deudaActual === "number"
+        ? `El importe total supera la deuda pendiente del campamento ($${deudaActual.toLocaleString("es-AR")}).`
+        : "El importe total supera la deuda pendiente del campamento.";
+    case "COMPROBANTE_REQUIRED":
+      return "Cuando existe un remanente a abonar debés adjuntar el comprobante correspondiente.";
+    case "RECIBIDO_POR_REQUIRED":
+      return "Para pagos en efectivo debés indicar quién recibió el dinero.";
+    case "IDEMPOTENCY_KEY_CONFLICT":
+      return "Esta solicitud ya fue registrada previamente. Recargá la página para verificar el estado.";
+    default:
+      return "No se pudo registrar la solicitud de pago con saldo a favor. Intentá nuevamente.";
+  }
+}
+
+async function calcularSaldoPersonaDesdeDb(
+  supabase: ReturnType<typeof createCampamentoClient>,
+  personaId: string,
+): Promise<{ ok: true; saldoReal: number } | { ok: false; migracionPendiente: boolean }> {
+  let saldoReal = 0;
+  for (let page = 0; page < SALDOS_MAX_PAGES; page++) {
+    const from = page * SALDOS_PAGE_SIZE;
+    const to = from + SALDOS_PAGE_SIZE - 1;
+    const { data, error } = await supabase
+      .from("saldos_movimientos")
+      .select("tipo, importe")
+      .eq("persona_id", personaId)
+      .order("id", { ascending: true })
+      .range(from, to);
+
+    if (error) {
+      return { ok: false, migracionPendiente: esErrorTablaMigracionPendiente(error) };
+    }
+
+    const rows = Array.isArray(data) ? data : [];
+    for (const row of rows) {
+      const imp = Number(row.importe) || 0;
+      if (row.tipo === "CREDITO") saldoReal += imp;
+      else if (row.tipo === "DEBITO") saldoReal -= imp;
+    }
+
+    if (rows.length < SALDOS_PAGE_SIZE) {
+      return { ok: true, saldoReal };
+    }
+  }
+  return { ok: true, saldoReal };
+}
+
+async function obtenerContextoSaldoInscriptoServidor(
+  supabase: ReturnType<typeof createCampamentoClient>,
+  dni: string,
+): Promise<
+  | {
+      ok: true;
+      inscriptoId: string;
+      personaId: string | null;
+      deudaActual: number;
+      saldoReal: number;
+      saldoComprometidoPendiente: number;
+      solicitudesPendientes: Array<{
+        montoSaldo: number;
+        montoComplemento: number;
+        created_at: string;
+      }>;
+    }
+  | { ok: false; error: string; migracionPendiente?: boolean }
+> {
+  const { data: inscripto, error: insError } = await supabase
+    .from("inscriptos")
+    .select("id, dni, tarifa, estado_inscripcion, persona_id")
+    .eq("dni", dni)
+    .maybeSingle();
+
+  if (insError) {
+    return { ok: false, error: "No se pudo consultar la inscripción en este momento." };
+  }
+  if (!inscripto || typeof inscripto.id !== "string") {
+    return { ok: false, error: "No encontramos una inscripción para el DNI indicado." };
+  }
+  if (inscripto.estado_inscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "Esta inscripción fue dada de baja y no admite nuevos pagos.",
+    };
+  }
+
+  const { data: pagos, error: pagosError } = await supabase
+    .from("pagos")
+    .select("monto, estado")
+    .eq("inscripto_id", inscripto.id);
+
+  if (pagosError) {
+    return { ok: false, error: "No se pudo consultar la deuda actual del campamento." };
+  }
+
+  const totalAbonado = (Array.isArray(pagos) ? pagos : [])
+    .filter((p) => p.estado === "APROBADO" || !p.estado)
+    .reduce((acc, p) => acc + (Number(p.monto) || 0), 0);
+  const tarifa = Number(inscripto.tarifa) || 0;
+  const deudaActual = Math.max(0, tarifa - totalAbonado);
+
+  let personaId: string | null =
+    typeof inscripto.persona_id === "string" && inscripto.persona_id.length > 0
+      ? inscripto.persona_id
+      : null;
+
+  if (!personaId) {
+    const { data: personaRow, error: perError } = await supabase
+      .from("personas")
+      .select("id")
+      .eq("dni", dni)
+      .maybeSingle();
+
+    if (perError) {
+      if (esErrorTablaMigracionPendiente(perError)) {
+        return { ok: false, error: "Funcionalidad de saldos en preparación.", migracionPendiente: true };
+      }
+      return { ok: false, error: "No se pudo consultar la disponibilidad de saldo." };
+    }
+    personaId = typeof personaRow?.id === "string" ? personaRow.id : null;
+  }
+
+  if (!personaId) {
+    return {
+      ok: true,
+      inscriptoId: inscripto.id,
+      personaId: null,
+      deudaActual,
+      saldoReal: 0,
+      saldoComprometidoPendiente: 0,
+      solicitudesPendientes: [],
+    };
+  }
+
+  const saldoRes = await calcularSaldoPersonaDesdeDb(supabase, personaId);
+  if (!saldoRes.ok) {
+    return {
+      ok: false,
+      error: saldoRes.migracionPendiente
+        ? "Funcionalidad de saldos en preparación."
+        : "No se pudo consultar el saldo disponible.",
+      migracionPendiente: saldoRes.migracionPendiente,
+    };
+  }
+
+  const { data: solPendientesRaw, error: solError } = await supabase
+    .from("solicitudes_pago_saldo")
+    .select("monto_saldo, monto_complemento, created_at")
+    .eq("persona_id", personaId)
+    .eq("estado", "PENDIENTE")
+    .order("created_at", { ascending: false });
+
+  if (solError) {
+    if (esErrorTablaMigracionPendiente(solError)) {
+      return {
+        ok: false,
+        error: "Migración de solicitudes de pago con saldo pendiente.",
+        migracionPendiente: true,
+      };
+    }
+    return { ok: false, error: "No se pudieron consultar las solicitudes en curso." };
+  }
+
+  const solicitudesPendientes = (Array.isArray(solPendientesRaw) ? solPendientesRaw : []).map(
+    (s) => ({
+      montoSaldo: Number(s.monto_saldo) || 0,
+      montoComplemento: Number(s.monto_complemento) || 0,
+      created_at: String(s.created_at || ""),
+    }),
+  );
+
+  const saldoComprometidoPendiente = solicitudesPendientes.reduce(
+    (acc, s) => acc + s.montoSaldo,
+    0,
+  );
+
+  return {
+    ok: true,
+    inscriptoId: inscripto.id,
+    personaId,
+    deudaActual,
+    saldoReal: saldoRes.saldoReal,
+    saldoComprometidoPendiente,
+    solicitudesPendientes,
+  };
+}
+
+/**
+ * Consulta la disponibilidad de saldo a favor aplicable a la cuota del campamento
+ * ÚNICAMENTE tras haber confirmado al participante con su `pagoToken` HMAC válido.
+ *
+ * Privacidad:
+ * - No modifica `buscarInscriptoPorDni` ni expone saldos en la consulta inicial por DNI.
+ * - No expone UUIDs (`persona_id`/`inscripto_id`), historial de movimientos, origen ni
+ *   saldos excedentes por encima de la deuda actual del campamento (`saldoAplicableMaximo`
+ *   está topeado en `min(saldoDisponibleNeto, deudaActual)`).
+ */
+export async function consultarDisponibilidadSaldoCampamento(input: {
+  dni: string;
+  pagoToken: string;
+}): Promise<ConsultarDisponibilidadSaldoResult> {
+  const dni = normalizarDniEstricto(input?.dni);
+  if (!dni) {
+    return { ok: false, error: "DNI inválido." };
+  }
+
+  const tokenPayload = verifyFamiliaPagoToken(input?.pagoToken, dni);
+  if (!tokenPayload) {
+    return {
+      ok: false,
+      error: "La sesión de consulta expiró o no es válida. Buscá el DNI nuevamente.",
+    };
+  }
+
+  const supabase = createCampamentoClient();
+  const ctx = await obtenerContextoSaldoInscriptoServidor(supabase, dni);
+  if (!ctx.ok) {
+    if (ctx.migracionPendiente) {
+      return {
+        ok: true,
+        migracionPendiente: true,
+        disponibilidad: {
+          tieneSaldoDisponible: false,
+          saldoAplicableMaximo: 0,
+          cubreTotalidadDeuda: false,
+          remanenteMinimo: 0,
+          deudaActual: 0,
+          solicitudesPendientes: [],
+          montoSaldoPendienteTotal: 0,
+        },
+      };
+    }
+    return { ok: false, error: ctx.error };
+  }
+
+  const calc = calcularSaldoAplicableMaximo({
+    saldoDisponibleReal: ctx.saldoReal,
+    saldoComprometidoPendiente: ctx.saldoComprometidoPendiente,
+    deudaActualCampamento: ctx.deudaActual,
+  });
+
+  return {
+    ok: true,
+    disponibilidad: {
+      tieneSaldoDisponible: calc.saldoAplicableMaximo > 0,
+      saldoAplicableMaximo: calc.saldoAplicableMaximo,
+      cubreTotalidadDeuda: calc.cubreTotalidadDeuda,
+      remanenteMinimo: calc.remanenteMinimo,
+      deudaActual: ctx.deudaActual,
+      solicitudesPendientes: ctx.solicitudesPendientes,
+      montoSaldoPendienteTotal: ctx.saldoComprometidoPendiente,
+    },
+  };
+}
+
+/**
+ * Crea una solicitud PENDIENTE de aplicación de saldo a favor SIN complemento
+ * (cubre total o parcialmente usando únicamente saldo, sin exigir comprobante).
+ * NUNCA debita el saldo: queda en estado PENDIENTE hasta aprobación administrativa.
+ */
+export async function solicitarPagoSoloSaldoFamilia(
+  input: SolicitarPagoSoloSaldoInput,
+): Promise<SolicitarPagoSoloSaldoResult> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, error: "Solicitud inválida." };
+  }
+
+  const secret = getCampaSecret();
+  if (!secret) {
+    return { ok: false, error: "El servicio de pagos no está disponible en este momento." };
+  }
+
+  const dni = normalizarDniEstricto(input.dni);
+  if (!dni) {
+    return { ok: false, error: "DNI inválido." };
+  }
+
+  const tokenPayload = verifyFamiliaPagoToken(input.pagoToken, dni);
+  if (!tokenPayload) {
+    return {
+      ok: false,
+      error: "La sesión del participante expiró. Volvé a buscar el DNI para continuar.",
+    };
+  }
+
+  const validacionMontos = validarMontosSolicitudPagoSaldo({
+    montoSaldo: input.montoSaldo,
+    montoComplemento: 0,
+  });
+  if (!validacionMontos.ok) {
+    return { ok: false, error: validacionMontos.error };
+  }
+
+  const telefono =
+    typeof input.telefono === "string"
+      ? input.telefono.trim().slice(0, MAX_TELEFONO_LENGTH) || null
+      : null;
+  const observaciones =
+    typeof input.observaciones === "string"
+      ? input.observaciones.trim().slice(0, MAX_OBSERVACIONES_LENGTH) || null
+      : null;
+
+  const idempotencyKey =
+    typeof input.idempotencyKey === "string" && input.idempotencyKey.trim().length >= 8
+      ? input.idempotencyKey.trim().slice(0, 160)
+      : `fam-sol-saldo:${createHmac("sha256", secret)
+          .update(`solo-saldo:${dni}:${validacionMontos.montoSaldo}:${tokenPayload.iat}`, "utf8")
+          .digest("hex")
+          .slice(0, 40)}`;
+
+  const supabase = createCampamentoClient();
+  const rateCheck = await aplicarRateLimitsSubidaPago(supabase, [dni], "subir_pago");
+  if (!rateCheck.allowed) {
+    return { ok: false, error: rateCheck.error };
+  }
+
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "campa_crear_solicitud_pago_saldo",
+    {
+      p_dni: dni,
+      p_monto_saldo: validacionMontos.montoSaldo,
+      p_monto_complemento: 0,
+      p_es_efectivo: false,
+      p_recibido_por: null,
+      p_comprobante_url: null,
+      p_comprobante_sha256: null,
+      p_contacto_telefono: telefono,
+      p_observaciones: observaciones,
+      p_idempotency_key: idempotencyKey,
+      p_metadata: { canal: "portal_familia", modalidad: "SOLO_SALDO" },
+    },
+  );
+
+  if (rpcError) {
+    console.error("[solicitarPagoSoloSaldoFamilia] Error ejecutando RPC de solicitud de saldo.");
+    return {
+      ok: false,
+      error: esErrorTablaMigracionPendiente(rpcError)
+        ? "Esta funcionalidad aún no está habilitada en la base de datos."
+        : "No se pudo registrar la solicitud de uso de saldo. Intentá nuevamente.",
+    };
+  }
+
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (!row || row.ok !== true) {
+    return {
+      ok: false,
+      error: mapearErrorCrearSolicitudSaldoRpc(
+        row?.error_code,
+        typeof row?.saldo_disponible === "number" ? Number(row.saldo_disponible) : undefined,
+        typeof row?.deuda_actual === "number" ? Number(row.deuda_actual) : undefined,
+      ),
+    };
+  }
+
+  return {
+    ok: true,
+    yaRegistrado: Boolean(row.already_existed),
+  };
+}
+
+/**
+ * Paso 1 para pago combinado (saldo a favor + transferencia/efectivo complementaria):
+ * valida token, montos, saldo disponible, deuda y metadatos del comprobante, y emite
+ * una URL firmada de subida directa a `comprobantes-campa` + token HMAC-SHA256.
+ */
+export async function prepararSolicitudPagoSaldoConComplemento(
+  input: PrepararSolicitudPagoSaldoComplementoInput,
+): Promise<PrepararSolicitudPagoSaldoComplementoResult> {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    return { ok: false, error: "Solicitud inválida." };
+  }
+
+  const secret = getCampaSecret();
+  if (!secret) {
+    return { ok: false, error: "El servicio de pagos no está disponible en este momento." };
+  }
+
+  const dni = normalizarDniEstricto(input.dni);
+  if (!dni) {
+    return { ok: false, error: "DNI inválido." };
+  }
+
+  const tokenPayload = verifyFamiliaPagoToken(input.pagoToken, dni);
+  if (!tokenPayload) {
+    return {
+      ok: false,
+      error: "La sesión del participante expiró. Volvé a buscar el DNI para continuar.",
+    };
+  }
+
+  const esEfectivo = input.esEfectivo === true;
+  const recibidoPor =
+    esEfectivo && typeof input.recibidoPor === "string"
+      ? input.recibidoPor.trim().slice(0, MAX_RECIBIDO_POR_LENGTH) || null
+      : null;
+
+  if (esEfectivo && !recibidoPor) {
+    return { ok: false, error: "Para pagos en efectivo, debés indicar quién recibió el dinero." };
+  }
+
+  const validacionMontos = validarMontosSolicitudPagoSaldo({
+    montoSaldo: input.montoSaldo,
+    montoComplemento: input.montoComplemento,
+  });
+  if (!validacionMontos.ok) {
+    return { ok: false, error: validacionMontos.error };
+  }
+  if (validacionMontos.montoComplemento <= 0) {
+    return {
+      ok: false,
+      error: "Si no hay remanente a transferir, enviá la solicitud de pago solo con saldo a favor.",
+    };
+  }
+
+  const validacionArchivo = validarMetadataArchivoParaSubidaDirecta(input.archivo, esEfectivo);
+  if (!validacionArchivo.ok) {
+    return { ok: false, error: validacionArchivo.error };
+  }
+
+  const telefono =
+    typeof input.telefono === "string"
+      ? input.telefono.trim().slice(0, MAX_TELEFONO_LENGTH) || null
+      : null;
+  const observaciones =
+    typeof input.observaciones === "string"
+      ? input.observaciones.trim().slice(0, MAX_OBSERVACIONES_LENGTH) || null
+      : null;
+
+  const idempotencyKey =
+    typeof input.idempotencyKey === "string" && input.idempotencyKey.trim().length >= 8
+      ? input.idempotencyKey.trim().slice(0, 160)
+      : `fam-sol-saldo-comp:${createHmac("sha256", secret)
+          .update(
+            `comp:${dni}:${validacionMontos.montoSaldo}:${validacionMontos.montoComplemento}:${validacionArchivo.sha256}`,
+            "utf8",
+          )
+          .digest("hex")
+          .slice(0, 40)}`;
+
+  const supabase = createCampamentoClient();
+  const rateCheck = await aplicarRateLimitsSubidaPago(supabase, [dni], "preparar_pago");
+  if (!rateCheck.allowed) {
+    return { ok: false, error: rateCheck.error };
+  }
+
+  // Verificar duplicado idempotente antes de subir a Storage
+  const { data: existingSol } = await supabase
+    .from("solicitudes_pago_saldo")
+    .select("id")
+    .eq("idempotency_key", idempotencyKey)
+    .maybeSingle();
+
+  if (existingSol?.id) {
+    return { ok: true, yaRegistrado: true };
+  }
+
+  // Prevalidación en vivo de saldo y deuda antes de autorizar subida
+  const ctx = await obtenerContextoSaldoInscriptoServidor(supabase, dni);
+  if (!ctx.ok) {
+    return { ok: false, error: ctx.error };
+  }
+  const calc = calcularSaldoAplicableMaximo({
+    saldoDisponibleReal: ctx.saldoReal,
+    saldoComprometidoPendiente: ctx.saldoComprometidoPendiente,
+    deudaActualCampamento: ctx.deudaActual,
+  });
+  const checkEnVivo = validarMontosSolicitudPagoSaldo({
+    montoSaldo: validacionMontos.montoSaldo,
+    montoComplemento: validacionMontos.montoComplemento,
+    saldoAplicableMaximo: calc.saldoAplicableMaximo,
+    deudaActual: ctx.deudaActual,
+  });
+  if (!checkEnVivo.ok) {
+    return { ok: false, error: checkEnVivo.error };
+  }
+
+  const nowMs = getEffectiveNowMs();
+  const claimToken = generateIdempotencyClaimToken();
+  const filePath = generarRutaSeguraComprobante(
+    idempotencyKey,
+    claimToken,
+    validacionArchivo.formato.ext,
+    secret,
+    nowMs,
+  );
+
+  const storageBucket = supabase.storage.from(STORAGE_BUCKET_COMPROBANTES);
+  const { data: signedData, error: signedError } = await storageBucket.createSignedUploadUrl(
+    filePath,
+    { upsert: false },
+  );
+
+  if (signedError || !signedData?.signedUrl || !validarOrigenSignedUploadUrl(signedData.signedUrl)) {
+    console.error("[prepararSolicitudPagoSaldoConComplemento] Error generando URL firmada de subida.");
+    return {
+      ok: false,
+      error: "No se pudo autorizar la subida del comprobante en este momento. Intentá nuevamente.",
+    };
+  }
+
+  const authPayload: FamiliaSaldoUploadAuthPayload = {
+    idempotencyKey,
+    dni,
+    montoSaldo: validacionMontos.montoSaldo,
+    montoComplemento: validacionMontos.montoComplemento,
+    esEfectivo,
+    recibidoPor,
+    telefono,
+    observaciones,
+    filePath,
+    fileSha256: validacionArchivo.sha256,
+    sizeBytes: validacionArchivo.tamanoBytes,
+    contentType: validacionArchivo.formato.contentType,
+    ext: validacionArchivo.formato.ext,
+    iat: nowMs,
+    exp: nowMs + FAMILIA_SALDO_UPLOAD_AUTH_TTL_MS,
+  };
+
+  const uploadAuthToken = signFamiliaSaldoUploadAuthToken(authPayload, secret);
+
+  return {
+    ok: true,
+    signedUploadUrl: signedData.signedUrl,
+    uploadAuthToken,
+    contentType: validacionArchivo.formato.contentType,
+    extension: validacionArchivo.formato.ext,
+  };
+}
+
+/**
+ * Paso 2 para pago combinado: verifica tamaño, magic bytes y SHA-256 reales del
+ * comprobante en Storage y registra la solicitud PENDIENTE mediante la RPC atómica.
+ */
+export async function confirmarSolicitudPagoSaldoConComplemento(
+  uploadAuthToken: string,
+): Promise<ConfirmarSolicitudPagoSaldoComplementoResult> {
+  const verified = verifyFamiliaSaldoUploadAuthToken(uploadAuthToken);
+  if (!verified.valid) {
+    return {
+      ok: false,
+      error: "La autorización de subida expiró o no es válida. Intentá enviar nuevamente.",
+    };
+  }
+
+  const p = verified.payload;
+  const supabase = createCampamentoClient();
+
+  // Reutilizar verificación estricta de Storage (tamaño real, magic bytes, SHA-256)
+  const fakeUploadPayload: FamiliaUploadAuthPayload = {
+    idempotencyKey: p.fileSha256,
+    claimToken: p.fileSha256,
+    filePath: p.filePath,
+    fileSha256: p.fileSha256,
+    sizeBytes: p.sizeBytes,
+    contentType: p.contentType,
+    ext: p.ext,
+    items: [{ dni: p.dni, monto: p.montoComplemento }],
+    esEfectivo: p.esEfectivo,
+    recibidoPor: p.recibidoPor,
+    telefono: p.telefono,
+    observaciones: p.observaciones,
+    iat: p.iat,
+    exp: p.exp,
+  };
+
+  const fileCheck = await verificarArchivoSubidoEnStorage(supabase, fakeUploadPayload);
+  if (!fileCheck.ok) {
+    if (fileCheck.kind === "INVALID_FILE") {
+      await compensarArchivoHuerfanoStorage(
+        supabase,
+        p.filePath,
+        "[confirmarSolicitudPagoSaldoConComplemento]",
+      );
+    }
+    return { ok: false, error: fileCheck.error };
+  }
+
+  const { data: urlData } = supabase.storage
+    .from(STORAGE_BUCKET_COMPROBANTES)
+    .getPublicUrl(p.filePath);
+  const comprobanteUrl = urlData?.publicUrl || p.filePath;
+
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "campa_crear_solicitud_pago_saldo",
+    {
+      p_dni: p.dni,
+      p_monto_saldo: p.montoSaldo,
+      p_monto_complemento: p.montoComplemento,
+      p_es_efectivo: p.esEfectivo,
+      p_recibido_por: p.recibidoPor,
+      p_comprobante_url: comprobanteUrl,
+      p_comprobante_sha256: p.fileSha256,
+      p_contacto_telefono: p.telefono,
+      p_observaciones: p.observaciones,
+      p_idempotency_key: p.idempotencyKey,
+      p_metadata: {
+        canal: "portal_familia",
+        modalidad: p.esEfectivo ? "SALDO_MAS_EFECTIVO" : "SALDO_MAS_TRANSFERENCIA",
+        storage_path: p.filePath,
+      },
+    },
+  );
+
+  if (rpcError) {
+    console.error("[confirmarSolicitudPagoSaldoConComplemento] Error en RPC de solicitud.");
+    await compensarArchivoHuerfanoStorage(
+      supabase,
+      p.filePath,
+      "[confirmarSolicitudPagoSaldoConComplemento]",
+    );
+    return {
+      ok: false,
+      error: "No se pudo registrar la solicitud de pago con saldo. Intentá nuevamente.",
+    };
+  }
+
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (!row || row.ok !== true) {
+    await compensarArchivoHuerfanoStorage(
+      supabase,
+      p.filePath,
+      "[confirmarSolicitudPagoSaldoConComplemento]",
+    );
+    return {
+      ok: false,
+      error: mapearErrorCrearSolicitudSaldoRpc(
+        row?.error_code,
+        typeof row?.saldo_disponible === "number" ? Number(row.saldo_disponible) : undefined,
+        typeof row?.deuda_actual === "number" ? Number(row.deuda_actual) : undefined,
+      ),
+    };
+  }
+
+  if (row.already_existed) {
+    await compensarArchivoHuerfanoStorage(
+      supabase,
+      p.filePath,
+      "[confirmarSolicitudPagoSaldoConComplemento]",
+    );
+    return { ok: true, yaRegistrado: true };
+  }
+
+  return { ok: true, yaRegistrado: false };
 }

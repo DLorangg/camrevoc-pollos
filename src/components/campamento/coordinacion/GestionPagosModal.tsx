@@ -172,6 +172,7 @@ export default function GestionPagosModal({
                   const esAprobado = estado === "APROBADO";
                   const esPendiente = estado === "PENDIENTE";
                   const esRechazado = estado === "RECHAZADO";
+                  const esRevertido = estado === "REVERTIDO";
 
                   return (
                     <div key={pago.id || idx} className="p-3.5 text-xs text-slate-700 space-y-1.5">
@@ -208,9 +209,18 @@ export default function GestionPagosModal({
                               Rechazado
                             </span>
                           )}
+                          {esRevertido && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-slate-200 px-2 py-0.5 text-[10px] font-bold text-slate-700 uppercase tracking-wider">
+                              Revertido
+                            </span>
+                          )}
 
                           {/* Badge de Medio de Pago */}
-                          {pago.es_efectivo ? (
+                          {pago.observaciones?.startsWith("[Saldo a favor") ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800 uppercase tracking-wider border border-emerald-200">
+                              💳 Saldo a favor
+                            </span>
+                          ) : pago.es_efectivo ? (
                             <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-900 uppercase tracking-wider border border-amber-300">
                               💵 Efectivo {pago.recibido_por ? `· ${pago.recibido_por}` : ""}
                             </span>

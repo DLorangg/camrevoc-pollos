@@ -412,4 +412,49 @@ const batch2 = runPsqlSql(`
 assert.equal(batch2, "1|0|1|0");
 console.log("  ✓ Rollback transaccional e idempotencia de lote verificados.");
 
+console.log("9. Aplicando Migración 8 y verificando [H-08] detección de IDEMPOTENCY_KEY_PERSONA_MISMATCH entre personas distintas...");
+runPsqlFile("docs/sql/2026-campamento-identidad-importador.sql");
+// Intentar reutilizar 'idem-key-0001' (perteneciente a persona1) para persona2 -> IDEMPOTENCY_KEY_PERSONA_MISMATCH
+const conflictSingle = runPsqlSql(`
+  SELECT ok::text || '|' || COALESCE(error_code, '') || '|' || already_existed::text || '|' || nuevo_saldo
+  FROM public.campa_registrar_movimiento_saldo(
+    '${persona2Id}'::uuid, 'CREDITO', 1000, 'Colisión intencional', 'OTRO', 'Admin', 'idem-key-0001', NULL, '{}'::jsonb
+  );
+`);
+assert.equal(conflictSingle, "false|IDEMPOTENCY_KEY_PERSONA_MISMATCH|false|12200");
+
+// En lote: un ítem nuevo válido + un ítem con idempotency_key perteneciente a otra persona -> rollback total
+const conflictBatchJson = JSON.stringify([
+  {
+    persona_id: persona2Id,
+    importe: 5000,
+    concepto: "Ítem válido que debe revertirse por rollback",
+    categoria: "VENTA_RAVIOLES",
+    referencia_origen: "ravioles:2026-05:conflict-1",
+    idempotency_key: "ravioles:2026-05:conflict-new-ok",
+    metadata: {},
+  },
+  {
+    persona_id: persona2Id,
+    importe: 25000,
+    concepto: "Colisión con clave de persona1",
+    categoria: "VENTA_RAVIOLES",
+    referencia_origen: "ravioles:2026-05:conflict-2",
+    idempotency_key: "idem-key-0001",
+    metadata: {},
+  },
+]);
+const errConflictBatch = runPsqlSqlExpectError(`
+  SELECT * FROM public.campa_importar_lote_saldos('${conflictBatchJson}'::jsonb, 'Admin', 'batch-conflict-01');
+`);
+assert.match(errConflictBatch, /IDEMPOTENCY_KEY_PERSONA_MISMATCH/);
+
+// Confirmar que el ítem 1 NO quedó insertado (saldo de persona2 sigue siendo 12200)
+const saldoP2AfterConflict = runPsqlSql(`
+  SELECT COALESCE(SUM(CASE WHEN tipo = 'CREDITO' THEN importe ELSE -importe END), 0)
+  FROM public.saldos_movimientos WHERE persona_id = '${persona2Id}'::uuid;
+`);
+assert.equal(saldoP2AfterConflict, "12200");
+console.log("  ✓ IDEMPOTENCY_KEY_PERSONA_MISMATCH verificado en movimiento individual y rollback de lote.");
+
 console.log("\n✅ TODAS LAS PRUEBAS DE INTEGRACIÓN POSTGRESQL 16 REAL (SALDOS) PASARON.\n");

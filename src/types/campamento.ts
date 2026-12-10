@@ -38,7 +38,7 @@ export interface DevolucionCampamento {
   confirmado_at: string | null;
 }
 
-export type EstadoPagoRegistro = "PENDIENTE" | "APROBADO" | "RECHAZADO";
+export type EstadoPagoRegistro = "PENDIENTE" | "APROBADO" | "RECHAZADO" | "REVERTIDO";
 export type SubidoPor = "FAMILIA" | "COORDINADOR";
 
 export interface PagoCampamento {
@@ -267,19 +267,52 @@ export interface ResumenSaldoPersona {
   movimientosRevertidosIds: string[];
 }
 
+export type TipoErrorCargaSaldos =
+  | "MIGRACION_PENDIENTE"
+  | "PERMISOS"
+  | "CONEXION"
+  | "INESPERADO";
+
 export type EstadoCoincidenciaRavioles =
   | "COINCIDENCIA_EXACTA"
   | "COINCIDENCIA_DUDOSA"
-  | "PERSONA_NO_ENCONTRADA"
-  | "DNI_DUPLICADO"
-  | "REGISTRO_INCOMPLETO_O_INVALIDO";
+  | "ALTA_NUEVA_IDENTIDAD"
+  | "MULTIPLE_REGISTRO_MISMO_DNI"
+  | "EXCLUIDO_O_INVALIDO";
+
+export type ModoIdentidadImportacionRavioles = "EXISTENTE" | "CREAR_PERSONA";
+
+export interface DecisionFilaImportacionRavioles {
+  /** Identificador determinista del registro (independiente del número de fila). */
+  registroId: string;
+  accion: "IMPORTAR" | "EXCLUIR";
+  apellido?: string;
+  nombre?: string;
+  etapaReferencia?: string | null;
+  motivo?: string;
+}
+
+export interface ManifiestoDecisionesRavioles {
+  version: 1;
+  periodo: string;
+  generadoEn: string;
+  decisiones: DecisionFilaImportacionRavioles[];
+}
 
 export interface FilaPreviewRavioles {
+  /** Identificador determinista de la fila (independiente del orden físico del CSV). */
+  registroId: string;
+  /** Número de fila informativo en el archivo cargado (no interviene en claves ni hashes). */
   filaNumero: number;
+  /** Ocurrencia canónica (1-indexed) dentro de registros con la misma huella base. */
+  ocurrenciaCanonica: number;
   dniOriginal: string;
   dniNormalizado: string | null;
   nombreCsv: string;
+  apellidoPropuesto: string;
+  nombrePropuesto: string;
   etapaReferencia: string;
+  etapaPropuesta: string | null;
   fechaRegistro: string | null;
   cajasVerdura: number | null;
   cajasPollo: number | null;
@@ -287,13 +320,17 @@ export interface FilaPreviewRavioles {
   montoTotalVenta: number | null;
   gananciaIndividual: number | null;
   estado: EstadoCoincidenciaRavioles;
+  /** Modo de resolución de identidad en `public.personas` (null si excluido/inválido). */
+  modoIdentidad: ModoIdentidadImportacionRavioles | null;
   motivo: string;
   personaId: string | null;
   personaNombreSistema: string | null;
   referenciaOrigen: string | null;
   idempotencyKey: string | null;
   yaAcreditado: boolean;
-  /** true solo si es COINCIDENCIA_EXACTA y aún no acreditado (las dudosas requieren aprobación explícita) */
+  /** true si el registro puede aprobarse/importarse (existente o alta de nueva identidad). */
+  habilitadoParaImportar: boolean;
+  /** true si viene preseleccionado por defecto en la vista previa. */
   seleccionablePorDefecto: boolean;
 }
 
@@ -304,15 +341,84 @@ export interface PreviewImportacionRavioles {
   conteos: {
     coincidenciaExacta: number;
     coincidenciaDudosa: number;
-    personaNoEncontrada: number;
-    dniDuplicado: number;
-    incompletoOInvalido: number;
+    altaNuevaIdentidad: number;
+    multipleRegistroMismoDni: number;
+    excluidoOInvalido: number;
     yaAcreditados: number;
   };
   totalImporteExactas: number;
+  totalImporteAltasNuevas: number;
   totalImporteDudosas: number;
+  totalImporteMultiplesDni: number;
   totalImporteAcreditable: number;
   filas: FilaPreviewRavioles[];
+}
+
+// ─── Solicitudes de Pago de Campamento con Saldo a Favor (Migración 9) ───────
+
+export type EstadoSolicitudPagoSaldo = "PENDIENTE" | "APROBADA" | "RECHAZADA" | "REVERTIDA";
+
+export interface SolicitudSaldoPendientePublicaDTO {
+  montoSaldo: number;
+  montoComplemento: number;
+  created_at: string;
+}
+
+/**
+ * DTO público estrictamente acotado para consultar disponibilidad de saldo a favor
+ * en `/campamento/pagos` (requiere `pagoToken` HMAC válido).
+ * No expone `persona_id`, historial de movimientos, totales históricos de créditos/débitos
+ * ni saldos excedentes por encima de la deuda actual del campamento.
+ */
+export interface DisponibilidadSaldoCampamentoDTO {
+  tieneSaldoDisponible: boolean;
+  /** Topeado en `min(saldoDisponibleNetoDePendientes, deudaActualCampamento)`. */
+  saldoAplicableMaximo: number;
+  /** true cuando el saldo aplicable cubre el 100% de la deuda actual del campamento. */
+  cubreTotalidadDeuda: boolean;
+  /** Remanente mínimo a abonar si se aplica todo `saldoAplicableMaximo`. */
+  remanenteMinimo: number;
+  deudaActual: number;
+  solicitudesPendientes: SolicitudSaldoPendientePublicaDTO[];
+  montoSaldoPendienteTotal: number;
+}
+
+export interface SolicitudPagoSaldoAdmin {
+  id: string;
+  created_at: string;
+  updated_at: string;
+  inscripto_id: string;
+  persona_id: string;
+  destino: string;
+  etapa: string;
+  tarifa_snapshot: number;
+  deuda_snapshot: number;
+  monto_saldo: number;
+  monto_complemento: number;
+  es_efectivo: boolean;
+  recibido_por: string | null;
+  comprobante_url: string | null;
+  contacto_telefono: string | null;
+  observaciones: string | null;
+  estado: EstadoSolicitudPagoSaldo;
+  saldo_movimiento_id: string | null;
+  pago_saldo_id: string | null;
+  pago_complemento_id: string | null;
+  reversion_movimiento_id: string | null;
+  resuelto_por: string | null;
+  resuelto_at: string | null;
+  motivo_rechazo: string | null;
+  revertido_por: string | null;
+  revertido_at: string | null;
+  motivo_reversion: string | null;
+  // Campos enriquecidos en servidor para Admin General
+  inscriptoNombre: string;
+  inscriptoApellido: string;
+  inscriptoDni: string;
+  inscriptoEstado: EstadoInscripcion;
+  deudaActualCampamento: number;
+  saldoDisponibleActual: number;
+  saldoSuficienteAhora: boolean;
 }
 
 

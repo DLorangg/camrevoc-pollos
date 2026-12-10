@@ -3,7 +3,10 @@ import { redirect } from "next/navigation";
 import { verificarAdminGeneralSession } from "@/app/campamento/actions/admin-general-auth";
 import { obtenerDatosAdminGeneral } from "@/app/campamento/actions/admin-general-actions";
 import { listarGaleriasComprobantesAction } from "@/app/campamento/actions/galerias-privadas";
-import { obtenerSaldosAdminGeneralAction } from "@/app/campamento/actions/saldos-actions";
+import {
+  obtenerSaldosAdminGeneralAction,
+  obtenerSolicitudesPagoSaldoAdminGeneralAction,
+} from "@/app/campamento/actions/saldos-actions";
 import AdminGeneralDashboard from "@/components/campamento/admin-general/AdminGeneralDashboard";
 
 export const dynamic = "force-dynamic";
@@ -21,10 +24,11 @@ export default async function AdminGeneralPage() {
     redirect("/campamento/admin-general/login");
   }
 
-  const [datosRes, galeriasRes, saldosRes] = await Promise.all([
+  const [datosRes, galeriasRes, saldosRes, solicitudesSaldoRes] = await Promise.all([
     obtenerDatosAdminGeneral(),
     listarGaleriasComprobantesAction(),
     obtenerSaldosAdminGeneralAction(),
+    obtenerSolicitudesPagoSaldoAdminGeneralAction(),
   ]);
 
   const { ok, inscriptos, inscriptosBaja, metricas, error } = datosRes;
@@ -50,9 +54,21 @@ export default async function AdminGeneralPage() {
       inscriptosBaja={inscriptosBaja || []}
       metricas={metricas}
       galerias={galeriasRes.galerias || []}
-      saldosResumenes={saldosRes.resumenes || []}
-      saldosTotales={saldosRes.totalesGlobales}
+      saldosResumenes={saldosRes.ok ? saldosRes.resumenes || [] : []}
+      saldosTotales={saldosRes.ok ? saldosRes.totalesGlobales : undefined}
       saldosMigracionPendiente={Boolean(saldosRes.migracionPendiente)}
+      saldosError={!saldosRes.ok ? saldosRes.error || "Error al cargar los saldos a favor." : null}
+      saldosErrorTipo={!saldosRes.ok ? saldosRes.errorTipo || "INESPERADO" : null}
+      solicitudesSaldo={solicitudesSaldoRes.ok ? solicitudesSaldoRes.solicitudes || [] : []}
+      solicitudesSaldoMigracionPendiente={Boolean(solicitudesSaldoRes.migracionPendiente)}
+      solicitudesSaldoError={
+        !solicitudesSaldoRes.ok
+          ? solicitudesSaldoRes.error || "Error al cargar las solicitudes de saldo."
+          : null
+      }
+      solicitudesSaldoErrorTipo={
+        !solicitudesSaldoRes.ok ? solicitudesSaldoRes.errorTipo || "INESPERADO" : null
+      }
     />
   );
 }

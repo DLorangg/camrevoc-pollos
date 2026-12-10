@@ -153,16 +153,32 @@ Para temporadas futuras o revisiones estructurales, se evaluaron tres alternativ
 
 ---
 
-## 10. Saldos a Favor por Persona e Importación de Ganancias de Ravioles
+## 10. Saldos a Favor por Persona e Integración con Ravioles
 
-1. **Identidad Desacoplada (`personas`):** Los saldos a favor se asocian a la entidad canónica `personas` (identificada por DNI normalizado de 7 a 9 dígitos), independiente de tener o no una inscripción activa en Campamentos 2027.
+1. **Identidad Desacoplada (`personas`):** Los saldos a favor se asocian a la entidad canónica `personas` (identificada por DNI normalizado de 7 a 9 dígitos), independiente de tener o no una inscripción activa en Campamentos 2027. Cuando una persona creada previamente (p. ej. por el importador histórico o venta de Ravioles) se inscribe posteriormente al campamento, el trigger endurecido de Migración 8 reutiliza exactamente su `persona_id` UUID y todo su historial económico.
 2. **Libro Mayor Inmutable:** Cada operación se registra como `CREDITO` o `DEBITO` en pesos enteros positivos (`BIGINT > 0`) con categoría (`VENTA_RAVIOLES`, `CAMPAMENTO`, `DEVOLUCION`, `BUZOS`, `OTRO`), concepto, responsable y referencia de origen. El saldo disponible es siempre `SUM(CREDITO) - SUM(DEBITO)` y nunca puede ser negativo.
 3. **Sin Edición ni Borrado Silencioso:** Los movimientos confirmados no pueden editarse ni eliminarse. Toda corrección se realiza mediante un movimiento compensatorio de reversión único y auditable (`reversion_de_id`).
-4. **Reglas de Importación de Ravioles:**
-   - El importe acreditable proviene exclusivamente de la columna `Ganacia para c/u` (nunca `Monto` total de venta ni filas de resumen al pie).
-   - La identificación se realiza por DNI normalizado (eliminando sufijo `.0` y rechazando notación científica) y contrastando el nombre contra el padrón.
-   - Nunca se crean personas automáticamente ni se acreditan DNIs duplicados, filas sin DNI o coincidencias dudosas sin revisión humana explícita.
-   - La acreditación requiere vista previa y confirmación explícita en Admin General, se ejecuta en una sola transacción atómica (rollback total ante error) y es idempotente por `idempotency_key` para prevenir duplicaciones.
-   - Los archivos CSV con datos personales se mantienen localmente en `private-data/` (excluido de Git) y nunca se loguean DNIs ni nombres.
+4. **Importador Histórico Centralizado en `/ravioles/admin` (ADR-25):** El importador histórico oficial de ganancias de Ravioles (v2, Migración 8) opera en `/ravioles/admin` (se retiró el antiguo modal v1 de `/campamento/admin-general` para evitar implementaciones contradictorias). Desde `/campamento/admin-general` se conserva la gestión de saldos a favor, el alta manual de personas sin inscripción y un enlace directo a `/ravioles/admin`.
+5. **Procedimiento de Corrección de DNI (H-07) y Limitación del Campo Responsable (H-09):**
+   - Ante un error de tipeo en `inscriptos.dni` con `personas` ya creada, nunca se eliminan registros físicos ni se alteran filas de `saldos_movimientos`. Si no hay movimientos previos, se corrige en transacción auditada; si ya existen movimientos, se realizan movimientos compensatorios de reversión en la identidad errónea y acreditación referenciada en la identidad correcta.
+   - Mientras Admin General utilice autenticación por contraseña compartida (`CAMPAMENTO_ADMIN_GENERAL_PASSWORD`), el campo `responsable` registrado en movimientos y aprobaciones es autodeclarado por el operador (trazabilidad administrativa, no identidad criptográfica individual).
+
+---
+
+## 11. Pago de Campamentos con Saldo a Favor (Solicitudes y Aprobación Atómica)
+
+1. **Prohibición de Débito Directo por la Familia:** Ninguna consulta ni envío desde `/campamento/pagos` puede debitar `public.saldos_movimientos` ni insertar pagos aprobados en `public.pagos`. Toda solicitud familiar ingresa en `public.solicitudes_pago_saldo` con estado `PENDIENTE`.
+2. **Privacidad en Consulta por DNI:** `buscarInscriptoPorDni` no expone información de saldos a favor (preserva intacta su allowlist de 12 campos). La disponibilidad de saldo se consulta únicamente después de confirmar al participante presentando su `pagoToken` HMAC (`consultarDisponibilidadSaldoCampamento`) y devuelve solo el tope aplicable `min(saldoDisponibleNetoDePendientes, deudaActualCampamento)`, sin exponer `persona_id`, historial del libro mayor ni saldos excedentes.
+3. **Modalidades Admitidas (Individual por Participante):**
+   - **100% con saldo a favor (o solo aplicación de saldo sin complemento):** `monto_complemento = 0`. No exige comprobante ni datos bancarios.
+   - **Saldo parcial + transferencia o efectivo complementario:** `monto_complemento > 0`. Calcula automáticamente el remanente (`deudaActual - montoSaldo`) y exige comprobante verificado en `comprobantes-campa` (JPG/PNG/WEBP/PDF ≤ 10 MB, magic bytes y SHA-256).
+   - **Validación de límites:** `monto_saldo > 0`, `monto_saldo <= saldoDisponibleNeto`, y `monto_saldo + monto_complemento <= deudaActual`.
+4. **Aprobación Atómica en Admin General (`campa_aprobar_solicitud_pago_saldo`):**
+   - Ejecuta en una única transacción PostgreSQL con bloqueos `FOR UPDATE` sobre solicitud, inscripto y persona: revalidación del saldo disponible en vivo y de la deuda del campamento, débito en `public.saldos_movimientos` (`categoria = 'CAMPAMENTO'`), alta en `public.pagos` (`estado = 'APROBADO'`) por el monto del saldo (y por el monto complementario con su `comprobante_url` si `monto_complemento > 0`) y transición de la solicitud a `APROBADA`.
+   - Impide doble aprobación (`ALREADY_APPROVED`), doble débito, saldos negativos bajo concurrencia y pagos parciales huérfanos ante error intermedio (rollback total).
+5. **Rechazo y Reversión Compensatoria:**
+   - **Rechazo (`RECHAZADA`):** exige motivo obligatorio (3–300 caracteres), no genera débitos ni pagos y libera el saldo comprometido pendiente.
+   - **Reversión (`REVERTIDA`):** exclusiva para solicitudes `APROBADA`; en una única transacción genera un `CREDITO` compensatorio en `public.saldos_movimientos` (preservando el débito original intacto) y marca los pagos vinculados en `public.pagos` como `REVERTIDO` (excluidos de totales aprobados y galerías privadas, sin borrado físico). No se permite revertir manualmente de forma aislada el débito en `saldos_movimientos` sin revertir la solicitud completa.
+
 
 

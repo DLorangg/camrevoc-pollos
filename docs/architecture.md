@@ -63,10 +63,17 @@ src/app/
     │   ├── page.tsx             # Panel de inscripciones, protegido por sesión (/convivencia/admin)
     │   └── login/page.tsx       # Acceso con contraseña (/convivencia/admin/login)
     └── actions/                 # Server Actions exclusivas de Convivencia (inscripcion.ts, admin-actions.ts)
+
+└── ravioles/                    # MÓDULO 5: Venta de Ravioles La Superiora (integrado a camrevoc-campa)
+    ├── page.tsx                 # Formulario público con consulta por DNI y subida privada (/ravioles)
+    ├── admin/
+    │   ├── page.tsx             # Dashboard protegido, aprobación con crédito y retiro 19/12 (/ravioles/admin)
+    │   └── login/page.tsx       # Acceso reutilizando Admin General (/ravioles/admin/login)
+    └── actions/                 # Server Actions de Ravioles (public-actions.ts, admin-actions.ts)
 ```
 
 ### Principio de Aislamiento
-A pesar de compartir el mismo runtime de Node.js / Next.js, **Pollos, Campamentos, Buzos y Convivencia mantienen sus lógicas y modelos de datos desacoplados**. Cada módulo encapsula sus propias Server Actions, componentes en `src/components/[modulo]/` y configuraciones en `src/config/`. Campamentos utiliza su propio proyecto Supabase (`camrevoc-campa`), mientras que Buzos, Pollos y Convivencia operan sobre el proyecto principal (`camrevoc-pollos`) con tablas independientes (`convivencia_*` para Convivencia; cliente servidor propio en `src/lib/supabase/convivencia.ts`). La autenticación de `/convivencia/admin` se resuelve en el Server Component y en la Server Action (cookie `convivencia_admin_session`), igual que Buzos y Campamentos, sin pasar por `proxy.ts`.
+A pesar de compartir el mismo runtime de Node.js / Next.js, **Pollos, Campamentos, Buzos, Convivencia y Ravioles mantienen sus módulos desacoplados**. Cada módulo encapsula sus propias Server Actions, componentes en `src/components/[modulo]/` y configuraciones en `src/config/`. **Campamentos y Ravioles** operan sobre `camrevoc-campa` para compartir de forma transaccional `public.personas`, `public.saldos_movimientos`, `campa_rate_limits` y el bucket privado `comprobantes-campa` (con prefijos aislados `ravioles/` vs `familias/`/`[1-7]/`), mientras que Pollos, Buzos y Convivencia operan sobre `camrevoc-pollos`. La autenticación de `/ravioles/admin` reutiliza `verificarAdminGeneralSession()` (`campa_admin_general_session`), sin pasar por `proxy.ts`.
 
 ---
 
@@ -134,4 +141,5 @@ Next.js 16 incorpora `proxy.ts` como evolución oficial para el control perimetr
 | Modificar ventas, ranking, vales o panel de pollos | `docs/pollos/README.md`, `docs/pollos/business-rules.md`, `docs/pollos/flujo.md` |
 | Modificar inscripción, pagos o coordinación de campamentos | `docs/campamentos/README.md`, `docs/campamentos/business-rules.md`, `docs/campamentos/flujo.md` |
 | Modificar la Convivencia Familiar (inscripción, panel, SQL) | `docs/convivencia/README.md`, `docs/convivencia/business-rules.md`, `docs/convivencia/flujo.md`, `docs/convivencia/schema.sql` |
+| Modificar la Venta de Ravioles (formulario, admin, retiro, SQL) | `docs/ravioles/README.md`, `docs/ravioles/business-rules.md`, `docs/ravioles/flujo.md`, `docs/sql/2026-ravioles-pedidos.sql` |
 | Cambiar cuentas bancarias o identidad | `docs/shared/bank-and-identity.md` |

@@ -107,25 +107,20 @@ Sistema transversal de saldos a favor individuales asociados a una entidad canó
 
 ---
 
-## 3. Auditoría Técnica (Hallazgos Registrados Sin Corregir)
+## 3. Auditoría Técnica (Estado Actualizado: H-01 a H-10 Resueltos Localmente)
 
-Veredicto de la auditoría técnica independiente: **APTO CON OBSERVACIONES** (0 hallazgos CRÍTICOS; 3 ALTOS, 4 MEDIOS, 3 BAJOS).
+Todos los hallazgos identificados en la auditoría técnica fueron atendidos en código, pruebas y documentación (cambios locales sin commitear; SQL pendiente de ejecución manual):
 
-### Hallazgos ALTOS (prioritarios antes de producción)
-- **[H-01 · ALTO] Idempotencia de movimientos manuales:** `SaldoPersonaPanel.tsx` invoca `registrarMovimientoSaldoAction` sin pasar `idempotencyKey`, por lo que `saldos-actions.ts` genera `manual:${randomUUID()}` en cada llamada. Un doble clic antes del render o un reintento tras timeout de red puede duplicar un crédito o débito manual.
-- **[H-02 · ALTO] Idempotencia de importación CSV acoplada a `filaNumero`:** `generarIdempotencyKeyRavioles` en `src/lib/campamento/saldos.ts` incluye `fila:${filaNumero}` en el hash. Si el CSV se reordena, se eliminan filas vacías/de pie o se exporta otra vista antes de reimportar, cambia el hash y puede duplicar acreditaciones.
-- **[H-03 · ALTO] Límite de 1.000 registros de PostgREST y enmascaramiento de errores:** `obtenerSaldosAdminGeneralAction` en `src/app/campamento/actions/saldos-actions.ts` consulta `personas` y `saldos_movimientos` sin paginación ni agregación en PostgreSQL (truncamiento silencioso al superar 1.000 filas por defecto de PostgREST, distorsionando saldos visuales en Admin General). Además, trata cualquier error de BD como `migracionPendiente: true` sin validar específicamente el código `42P01`.
-
-### Hallazgos MEDIOS
-- **[H-04 · MEDIO] Consulta sin filtro de `idempotency_key` en vista previa:** `cargarPersonasEIdempotenciasParaPreview` trae todos los `idempotency_key` de `VENTA_RAVIOLES` sin `.in(...)` ni paginación (mismo límite de 1.000 filas a largo plazo).
-- **[H-05 · MEDIO] Acción/botón de lectura local de CSV expuesto sin restringir a desarrollo:** `previsualizarCsvRaviolesLocalAction` y el botón `"Previsualizar CSV local (private-data)"` fallarán en Vercel donde `private-data/` no existe; conviene ocultarlos cuando `NODE_ENV === "production"`.
-- **[H-06 · MEDIO] Falta de alta manual de `public.personas` en Admin General:** No existe formulario/acción para dar de alta personas sin inscripción activa en Campamentos 2027, lo que impide acreditar desde UI a animadores que aparezcan como `PERSONA_NO_ENCONTRADA`.
-- **[H-07 · MEDIO] Modificación posterior de `inscriptos.dni`:** Corregir un typo en `inscriptos.dni` genera una nueva `persona` vía trigger y deja la anterior huérfana (sin transferir saldos); requiere procedimiento administrativo si ocurre.
-
-### Hallazgos BAJOS
-- **[H-08 · BAJO] Validación de `persona_id` en colisión de `idempotency_key`:** `campa_registrar_movimiento_saldo` no verifica que `m.persona_id = p_persona_id` al encontrar una clave ya existente.
-- **[H-09 · BAJO] Responsable autodeclarado:** El campo `responsable` es texto libre en UI (coherente con la contraseña compartida de Admin General, pero sin identidad nominal criptográfica).
-- **[H-10 · BAJO] Badge `"Solo Lectura"` desactualizado:** `AdminGeneralDashboard.tsx` mantiene la etiqueta `Solo Lectura` en el encabezado pese a las acciones de Galerías Privadas y Saldos a Favor.
+- **[H-01 · ALTO — RESUELTO] Idempotencia de movimientos manuales:** `SaldoPersonaPanel.tsx` genera un `operacionIdempotencyKey` estable por intento en el cliente (y guarda síncrona `submittingRef`), reutilizándolo en reintentos/doble clic y rotándolo solo al iniciar una nueva operación intencional. Verificado en `test/saldos-favor.mjs`.
+- **[H-02 · ALTO — RESUELTO] Idempotencia CSV sin `filaNumero` y soporte a múltiples ventas legítimas:** `saldos.ts` calcula la `idempotency_key` desde una huella canónica de contenido (`saldos_ravioles.v2`) + índice de ocurrencia para filas idénticas, totalmente independiente del orden de filas. Dos ventas distintas de la misma persona generan claves distintas y pueden aprobarse explícitamente; dos filas 100% idénticas se marcan con `esFilaIdenticaDuplicada: true` y requieren revisión y confirmación explícita. Verificado en `test/saldos-favor.mjs`.
+- **[H-03 · ALTO — RESUELTO] Paginación completa >1.000 filas y clasificación de errores:** `obtenerSaldosAdminGeneralAction` pagina completamente con `.range(from, to)` de a 1.000 registros (sin truncamiento de PostgREST), aborta ante cualquier fallo de página para nunca mostrar saldos parciales, y distingue explícitamente `MIGRACION_PENDIENTE` (`42P01`/`PGRST205`), `PERMISOS` (`42501`), `CONEXION` (`57014`/red) e `INESPERADO`. Verificado con 2.350 movimientos en `test/saldos-favor.mjs`.
+- **[H-04 · MEDIO — RESUELTO] Consulta acotada de idempotencias en preview:** `cargarPersonasEIdempotenciasParaPreview` extrae las claves candidatas del CSV y consulta `saldos_movimientos` en chunks de 200 con `.in("idempotency_key", chunk)`. Verificado en `test/saldos-favor.mjs`.
+- **[H-05 · MEDIO — RESUELTO] Lectura local restringida a desarrollo:** `previsualizarCsvRaviolesLocalAction` bloquea cuando `NODE_ENV === "production"` y `ImportadorRaviolesModal` oculta el botón local si `!permitirCsvLocal`. Verificado en `test/saldos-favor.mjs`.
+- **[H-06 · MEDIO — RESUELTO] Alta manual de `personas` sin inscripción:** agregada `crearPersonaAdminGeneralAction` y modal *"Nueva persona"* en `SaldosFavorSection.tsx` con validación de sesión, DNI y duplicados (`23505`). El importador sigue sin crear personas automáticamente. Verificado en `test/saldos-favor.mjs`.
+- **[H-07 · MEDIO — DOCUMENTADO] Procedimiento seguro de corrección de DNI:** documentado en `docs/database.md` y `docs/campamentos/business-rules.md` (sin borrado físico ni mutación del libro mayor).
+- **[H-08 · BAJO — RESUELTO] Detección de `IDEMPOTENCY_KEY_CONFLICT` entre personas:** implementado en `campa_registrar_movimiento_saldo` y `campa_importar_lote_saldos` (con rollback completo de lote) y mapeado en `saldos-actions.ts`. Verificado en PostgreSQL 16.6 real (`test/postgres-integration-saldos.mjs` bloque 9) y `test/saldos-favor.mjs`.
+- **[H-09 · BAJO — DOCUMENTADO] Limitación de identidad del responsable:** documentado en `docs/decisions.md` (ADR-23) y `docs/campamentos/business-rules.md` que bajo contraseña compartida el responsable es autodeclarado.
+- **[H-10 · BAJO — RESUELTO] Badge de Admin General actualizado:** reemplazado `"Solo Lectura"` por `"Tesorería y Gestión"` en `AdminGeneralDashboard.tsx`.
 
 ---
 

@@ -226,7 +226,7 @@ export async function crearGaleriaComprobantesAction(
       // - APROBADO (o legado sin estado): incluir.
       // - PENDIENTE: incluir claramente identificado como pendiente.
       // - RECHAZADO: excluir de la galería (conservando el archivo intacto para uso interno).
-      if (pago.estado === "RECHAZADO") {
+      if (pago.estado === "RECHAZADO" || pago.estado === "REVERTIDO") {
         continue;
       }
       const arr = pagosPorInscripto.get(pago.inscripto_id) || [];
