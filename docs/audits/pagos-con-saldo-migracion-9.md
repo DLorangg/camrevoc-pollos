@@ -4,9 +4,10 @@
 - **Rama:** `feat/bajas-devoluciones-galerias-privadas` (PR #12 sobre `main` `5514998`)
 - **Migración 9:** `docs/sql/2026-campamento-pagos-con-saldo.sql`
   - **SHA-256:** `d2543829e7f9fb856877f721147c0c01c138f915e4884a6dd3f5f9d557e6ec6e`
+  - **Estado en Producción (`camrevoc-campa`, `bsqwvekgxyrdhyutpdlr`):** **APLICADA Y VALIDADA EN PRODUCCIÓN** el `10/12/2026` (`POSTCHECK_OK`, PostgreSQL `17.6`).
 - **Migración 9b (post-despliegue):** `docs/sql/2026-campamento-pagos-revoke-direct-writes.sql`
   - **SHA-256:** `c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`
-- **Estado en Producción:** **NO APLICADAS** (scripts listos, idempotentes y verificados en PostgreSQL 17.6 local descartable y en dry-run sobre snapshot de esquema productivo sin PII; aislamiento de Preview **C-01 completado**; requieren autorización explícita antes de ejecutarse en `camrevoc-campa`).
+  - **Estado en Producción:** **PENDIENTE** (se aplicará exclusivamente después de mergear PR #12, desplegar Production y verificar smoke tests).
 
 ---
 
@@ -59,11 +60,43 @@ Todas las pruebas se ejecutaron localmente sobre fixtures sintéticos y un clús
 
 ---
 
-## 4. Procedimiento Seguro de Despliegue (En Orden)
+## 4. Ejecución y Validación de Migración 9 en Producción (`10/12/2026`)
 
-1. **Aislamiento `C-01` en Vercel (COMPLETADO):** Preview sin variables de Supabase ni credenciales productivas y 12 deployments Preview `Ready` históricos eliminados (`Current Production` intacto).
-2. **Confirmar respaldo pre-M9 vigente** y verificar `SHA-256` de `docs/sql/2026-campamento-pagos-con-saldo.sql` (`d2543829e7f9fb856877f721147c0c01c138f915e4884a6dd3f5f9d557e6ec6e`).
-3. **Aplicar Migración 9** manualmente en el SQL Editor de `camrevoc-campa` (compatible con el código vigente durante el rollout; `service_role` aún conserva `INSERT`/`UPDATE` en `public.pagos` protegidos por `guard_pagos_insert`/`guard_pagos_update`).
-4. **Verificar catálogo post-M9** (`campa_internal`, 11 RPCs, 14 scopes, 0 drift en `33` movimientos históricos de Ravioles por `\$1.448.750`).
-5. **Revisar commit, hacer push, aprobar y mergear PR #12 a `main`**, desplegando a producción en Vercel y verificando smoke tests de lectura/operación.
-6. **Verificar `SHA-256` de Migración 9b** (`c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`) y **aplicar `docs/sql/2026-campamento-pagos-revoke-direct-writes.sql`** en `camrevoc-campa` para cerrar definitivamente las escrituras directas sobre `public.pagos`.
+- **Proyecto:** `camrevoc-campa` (`bsqwvekgxyrdhyutpdlr`) · **Motor:** PostgreSQL `17.6`
+- **Archivo ejecutado:** `docs/sql/2026-campamento-pagos-con-saldo.sql` (`SHA-256`: `d2543829e7f9fb856877f721147c0c01c138f915e4884a6dd3f5f9d557e6ec6e`)
+- **Resultado del post-check:** **`POSTCHECK_OK`**
+  - Esquema privado `campa_internal` creado (sin `USAGE` para `service_role`) y tabla `campa_internal.tx_capabilities` con `RLS + FORCE ROW LEVEL SECURITY`.
+  - Tabla `public.solicitudes_pago_saldo` creada con `RLS + FORCE ROW LEVEL SECURITY`.
+  - **11 RPC** verificadas con firma exacta.
+  - **2 triggers** de protección instalados sobre `public.pagos` (`trg_pagos_guard_insert`, `trg_pagos_guard_update`).
+  - **14 scopes** de rate limiting verificados en `campa_rate_limits_scope_check`.
+  - Permisos de `service_role` sobre `public.pagos`: **`SELECT`, `INSERT` y `UPDATE` permitidos; `DELETE` revocado** (compatibilidad de ventana hasta aplicar M9b post-despliegue).
+
+### Línea Base de Producción Confirmada Después de M9
+
+| Tabla / indicador | Valor |
+|---|---:|
+| `personas` | 194 |
+| `inscriptos` | 191 |
+| `pagos` | 49 |
+| `devoluciones` | 0 |
+| `saldos_movimientos` | 34 |
+| `neto_saldos` | 1.462.750 |
+| `ravioles_pedidos` | 2 |
+
+### Respaldo Previo a Migración 9
+
+Antes de ejecutar Migración 9 en `camrevoc-campa` (plan `Free`, sin backups administrados en Supabase) se generaron dos capas locales con permisos restrictivos:
+1. **Respaldo lógico local completo** (esquema de Migraciones 1–8 y exportación de las 15 tablas) con checksums SHA-256 verificados (`OK`).
+2. **Dump nativo PostgreSQL en formato `CUSTOM`** (`04-camrevoc-campa-pre-m9.dump`, `SHA-256`: `161cb348b0cb584c7a481b05a95d662773edb6a7917085baf07187e4d1764cf4`) generado con `pg_dump` 18.7 vía Session Pooler. **Alcance de verificación:** únicamente se verificó la legibilidad de su catálogo mediante `pg_restore --list` (no fue restaurado ni probado en un entorno de restauración).
+
+---
+
+## 5. Procedimiento Seguro de Despliegue (En Orden)
+
+1. **C-01 Preview isolation:** **COMPLETADO** (Preview sin variables de Supabase ni credenciales productivas; 12 deployments Preview `Ready` históricos eliminados; `Current Production` intacto).
+2. **Migración 9 (`2026-campamento-pagos-con-saldo.sql`):** **APLICADA Y VALIDADA EN PRODUCCIÓN** (`POSTCHECK_OK`).
+3. **PR #12:** **PENDIENTE** de autorización para salir de Draft y hacer merge a `main`.
+4. **Deploy de Production:** pendiente tras el merge de PR #12.
+5. **Smoke tests de la aplicación desplegada:** verificación funcional y de seguridad en Production.
+6. **Migración 9b (`docs/sql/2026-campamento-pagos-revoke-direct-writes.sql`):** **PENDIENTE** — aplicar exclusivamente **después** de verificar el deploy en Production (`SHA-256`: `c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`) para revocar `INSERT` y `UPDATE` directos de `service_role` sobre `public.pagos`.
