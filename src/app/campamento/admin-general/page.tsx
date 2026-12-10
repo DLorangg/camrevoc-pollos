@@ -50,9 +50,12 @@ export default async function AdminGeneralPage() {
       inscriptosBaja={inscriptosBaja || []}
       metricas={metricas}
       galerias={galeriasRes.galerias || []}
-      saldosResumenes={saldosRes.resumenes || []}
-      saldosTotales={saldosRes.totalesGlobales}
+      saldosResumenes={saldosRes.ok ? saldosRes.resumenes || [] : []}
+      saldosTotales={saldosRes.ok ? saldosRes.totalesGlobales : undefined}
       saldosMigracionPendiente={Boolean(saldosRes.migracionPendiente)}
+      saldosError={!saldosRes.ok ? saldosRes.error || "Error al cargar los saldos a favor." : null}
+      saldosErrorTipo={!saldosRes.ok ? saldosRes.errorTipo || "INESPERADO" : null}
+      permitirCsvLocal={process.env.NODE_ENV !== "production"}
     />
   );
 }

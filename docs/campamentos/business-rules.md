@@ -161,8 +161,12 @@ Para temporadas futuras o revisiones estructurales, se evaluaron tres alternativ
 4. **Reglas de Importación de Ravioles:**
    - El importe acreditable proviene exclusivamente de la columna `Ganacia para c/u` (nunca `Monto` total de venta ni filas de resumen al pie).
    - La identificación se realiza por DNI normalizado (eliminando sufijo `.0` y rechazando notación científica) y contrastando el nombre contra el padrón.
-   - Nunca se crean personas automáticamente ni se acreditan DNIs duplicados, filas sin DNI o coincidencias dudosas sin revisión humana explícita.
+   - Nunca se crean personas automáticamente desde el importador. Para personas sin inscripción activa en Campamentos existe el alta manual explícita («Nueva persona») en Admin General.
+   - Dos filas de una misma persona pueden representar ventas legítimas distintas: no se deduplica por DNI ni por importe. Cada operación genera una `idempotency_key` estable basada en su huella de contenido (independiente de la posición de fila en el CSV). Las filas repetidas por DNI o con contenido 100% idéntico nunca se auto-seleccionan y requieren revisión y confirmación humana explícita.
    - La acreditación requiere vista previa y confirmación explícita en Admin General, se ejecuta en una sola transacción atómica (rollback total ante error) y es idempotente por `idempotency_key` para prevenir duplicaciones.
-   - Los archivos CSV con datos personales se mantienen localmente en `private-data/` (excluido de Git) y nunca se loguean DNIs ni nombres.
+   - Los archivos CSV con datos personales se mantienen localmente en `private-data/` (excluido de Git), la lectura local directa solo está habilitada en desarrollo (`NODE_ENV !== "production"`) y nunca se loguean DNIs ni nombres.
+5. **Procedimiento de Corrección de DNI (H-07) y Limitación del Campo Responsable (H-09):**
+   - Ante un error de tipeo en `inscriptos.dni` con `personas` ya creada, nunca se eliminan registros físicos ni se alteran filas de `saldos_movimientos`. Si no hay movimientos previos, se corrige en transacción auditada; si ya existen movimientos, se realizan movimientos compensatorios de reversión en la identidad errónea y acreditación referenciada en la identidad correcta.
+   - Mientras Admin General utilice autenticación por contraseña compartida (`CAMPAMENTO_ADMIN_GENERAL_PASSWORD`), el campo `responsable` registrado en movimientos e importaciones es autodeclarado por el operador (trazabilidad administrativa, no identidad criptográfica individual).
 
 

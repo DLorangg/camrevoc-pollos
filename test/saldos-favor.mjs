@@ -16,11 +16,17 @@ const dbState = {
   inscriptos: [],
   movimientos: [],
   failBatchOnIndex: -1,
+  tableErrors: {},
+  failOnRangeFrom: {},
+  inQueriesLog: [],
 };
 
 function resetDb() {
   mockAdminGeneralSession = false;
   dbState.failBatchOnIndex = -1;
+  dbState.tableErrors = {};
+  dbState.failOnRangeFrom = {};
+  dbState.inQueriesLog = [];
   dbState.personas = [
     {
       id: "11111111-1111-4111-8111-111111111111",
@@ -77,11 +83,21 @@ function nextUuid() {
 
 function makeQuery(table) {
   const filters = [];
-  let orderField = null;
-  let orderAsc = true;
+  const orders = [];
+  let rangeBounds = null;
+  let pendingInsert = null;
+  let wantSingle = false;
 
   const builder = {
     select() {
+      return builder;
+    },
+    insert(payload) {
+      pendingInsert = payload;
+      return builder;
+    },
+    single() {
+      wantSingle = true;
       return builder;
     },
     eq(col, val) {
@@ -89,15 +105,51 @@ function makeQuery(table) {
       return builder;
     },
     in(col, vals) {
+      dbState.inQueriesLog.push({ table, col, count: vals.length });
       filters.push((row) => vals.includes(row[col]));
       return builder;
     },
     order(col, opts) {
-      orderField = col;
-      orderAsc = opts?.ascending !== false;
+      orders.push({ col, asc: opts?.ascending !== false });
+      return builder;
+    },
+    range(from, to) {
+      rangeBounds = [from, to];
       return builder;
     },
     then(resolve) {
+      if (dbState.tableErrors[table]) {
+        resolve({ data: null, error: dbState.tableErrors[table] });
+        return;
+      }
+
+      if (pendingInsert) {
+        if (table === "personas") {
+          const exists = dbState.personas.some((p) => p.dni === pendingInsert.dni);
+          if (exists) {
+            resolve({ data: null, error: { code: "23505", message: "duplicate key value" } });
+            return;
+          }
+          const created = {
+            id: nextUuid(),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            ...pendingInsert,
+          };
+          dbState.personas.push(created);
+          resolve({ data: wantSingle ? created : [created], error: null });
+          return;
+        }
+      }
+
+      if (rangeBounds && dbState.failOnRangeFrom[table] === rangeBounds[0]) {
+        resolve({
+          data: null,
+          error: { code: "57014", message: "fetch failed: connection timeout on page" },
+        });
+        return;
+      }
+
       const source =
         table === "personas"
           ? dbState.personas
@@ -107,12 +159,23 @@ function makeQuery(table) {
           ? dbState.movimientos
           : [];
       let rows = source.filter((r) => filters.every((f) => f(r)));
-      if (orderField) {
+      if (orders.length > 0) {
         rows = [...rows].sort((a, b) => {
-          const av = String(a[orderField] ?? "");
-          const bv = String(b[orderField] ?? "");
-          return orderAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+          for (const o of orders) {
+            const av = String(a[o.col] ?? "");
+            const bv = String(b[o.col] ?? "");
+            const cmp = o.asc ? av.localeCompare(bv) : bv.localeCompare(av);
+            if (cmp !== 0) return cmp;
+          }
+          return 0;
         });
+      }
+      // Simular límite real de 1000 filas de PostgREST
+      if (rangeBounds) {
+        const [from, to] = rangeBounds;
+        rows = rows.slice(from, Math.min(to + 1, from + 1000));
+      } else {
+        rows = rows.slice(0, 1000);
       }
       resolve({ data: rows, error: null });
     },
@@ -155,6 +218,18 @@ const mockSupabaseClient = {
       if (p_idempotency_key) {
         const dup = dbState.movimientos.find((m) => m.idempotency_key === p_idempotency_key);
         if (dup) {
+          if (dup.persona_id !== p_persona_id) {
+            return {
+              data: [{
+                ok: false,
+                error_code: "IDEMPOTENCY_KEY_CONFLICT",
+                already_existed: false,
+                movimiento_id: null,
+                nuevo_saldo: getSaldoActual(p_persona_id),
+              }],
+              error: null,
+            };
+          }
           return {
             data: [{
               ok: true,
@@ -294,6 +369,9 @@ const mockSupabaseClient = {
             (m) => m.idempotency_key === item.idempotency_key,
           );
           if (dup) {
+            if (dup.persona_id !== item.persona_id) {
+              throw new Error("IDEMPOTENCY_KEY_CONFLICT");
+            }
             omitidos++;
             continue;
           }
@@ -714,6 +792,221 @@ await runTest("obtenerSaldosAdminGeneralAction lista personas incluso sin inscri
   );
   assert.ok(sinInscripcion);
   assert.equal(sinInscripcion.tieneInscripcionActiva, false);
+});
+
+console.log("\n--- 3. Pruebas de correcciones de auditoría (H-01 a H-08) ---");
+
+await runTest("[H-01 & H-08] Idempotencia manual evita duplicados en reintento y bloquea colisión entre personas", async () => {
+  mockAdminGeneralSession = true;
+  const p1 = dbState.personas[0].id;
+  const p2 = dbState.personas[1].id;
+  const clave = "manual:op-estable-0001";
+
+  const first = await saldosActions.registrarMovimientoSaldoAction({
+    personaId: p1,
+    tipo: "CREDITO",
+    importe: 15000,
+    concepto: "Crédito manual",
+    categoria: "OTRO",
+    responsable: "Admin",
+    idempotencyKey: clave,
+  });
+  assert.equal(first.ok, true);
+  assert.equal(first.alreadyExisted, false);
+  assert.equal(first.nuevoSaldo, 15000);
+
+  // Reintento / doble clic con la misma clave -> no duplica
+  const retry = await saldosActions.registrarMovimientoSaldoAction({
+    personaId: p1,
+    tipo: "CREDITO",
+    importe: 15000,
+    concepto: "Crédito manual",
+    categoria: "OTRO",
+    responsable: "Admin",
+    idempotencyKey: clave,
+  });
+  assert.equal(retry.ok, true);
+  assert.equal(retry.alreadyExisted, true);
+  assert.equal(retry.movimientoId, first.movimientoId);
+  assert.equal(getSaldoActual(p1), 15000);
+
+  // H-08: misma clave usada para otra persona -> conflicto explícito
+  const conflict = await saldosActions.registrarMovimientoSaldoAction({
+    personaId: p2,
+    tipo: "CREDITO",
+    importe: 15000,
+    concepto: "Colisión",
+    categoria: "OTRO",
+    responsable: "Admin",
+    idempotencyKey: clave,
+  });
+  assert.equal(conflict.ok, false);
+  assert.match(conflict.error, /conflicto de idempotencia/i);
+  assert.equal(getSaldoActual(p2), 0);
+});
+
+await runTest("[H-02] Reordenar CSV mantiene idempotencia, permite múltiples ventas legítimas y marca filas idénticas", async () => {
+  mockAdminGeneralSession = true;
+  const header =
+    "Marca temporal,Nombre y apellido del animador/a,DNI,Etapa,¿Cuántas cajas de VERDURA?,¿Cuántas cajas de POLLO?,Total,Monto,Ganacia para c/u,Comprobante";
+  const rowA = "2/05/2026 10:00:00,Sofía Pérez,40000001,4ta etapa,2,2,4,$60.000,$12.200,";
+  const rowB = "2/05/2026 10:10:00,Mateo Gómez,40000002,5ta etapa,1,1,2,$30.000,$6.100,";
+  const rowC1 = "2/05/2026 11:00:00,Lucía Martínez,40000003,6ta etapa,1,0,1,$15.000,$3.050,";
+  const rowC2 = "3/05/2026 18:00:00,Lucía Martínez,40000003,6ta etapa,2,0,2,$30.000,$6.100,";
+
+  const csvOriginal = [header, rowA, rowB, rowC1, rowC2].join("\n");
+  const prev1 = await saldosActions.previsualizarCsvRaviolesAction(csvOriginal);
+  assert.equal(prev1.ok, true);
+
+  // Las dos ventas distintas de Lucía (filas 4 y 5) NO se auto-seleccionan, pero tienen personaId y claves distintas
+  const fC1 = prev1.preview.filas.find((f) => f.filaNumero === 4);
+  const fC2 = prev1.preview.filas.find((f) => f.filaNumero === 5);
+  assert.equal(fC1.estado, "DNI_DUPLICADO");
+  assert.equal(fC2.estado, "DNI_DUPLICADO");
+  assert.equal(fC1.seleccionablePorDefecto, false);
+  assert.equal(fC2.seleccionablePorDefecto, false);
+  assert.ok(fC1.personaId && fC2.personaId);
+  assert.notEqual(fC1.idempotencyKey, fC2.idempotencyKey);
+
+  // Importar todas explícitamente (incluyendo las 2 ventas legítimas de Lucía)
+  const imp1 = await saldosActions.confirmarImportacionRaviolesAction({
+    csvText: csvOriginal,
+    filasAprobadas: [2, 3, 4, 5],
+    responsable: "Admin",
+    confirmacionExplicita: true,
+  });
+  assert.equal(imp1.ok, true);
+  assert.equal(imp1.resumen.acreditados, 4);
+  assert.equal(getSaldoActual(dbState.personas[2].id), 9150); // 3050 + 6100
+
+  // Reordenar completamente el CSV y re-previsualizar -> las 4 deben aparecer yaAcreditado=true (0 duplicados)
+  const csvReordenado = [header, rowC2, rowB, rowC1, rowA].join("\n");
+  const prevReord = await saldosActions.previsualizarCsvRaviolesAction(csvReordenado);
+  assert.equal(prevReord.ok, true);
+  assert.equal(prevReord.preview.conteos.yaAcreditados, 4);
+  assert.equal(prevReord.preview.filas.every((f) => f.yaAcreditado === true), true);
+
+  // Dos filas 100% idénticas en contenido -> marcadas con esFilaIdenticaDuplicada=true y claves distintas (occ:1, occ:2)
+  const csvIdenticas = [header, rowA, rowA].join("\n");
+  const prevIdent = saldosLib.analizarCsvRavioles({
+    csvText: csvIdenticas,
+    personas: dbState.personas,
+  });
+  assert.equal(prevIdent.ok, true);
+  assert.equal(prevIdent.preview.filas[0].esFilaIdenticaDuplicada, true);
+  assert.equal(prevIdent.preview.filas[1].esFilaIdenticaDuplicada, true);
+  assert.equal(prevIdent.preview.filas[0].seleccionablePorDefecto, false);
+  assert.notEqual(prevIdent.preview.filas[0].idempotencyKey, prevIdent.preview.filas[1].idempotencyKey);
+});
+
+await runTest("[H-03] Paginación completa >1.000 movimientos (2.350 movs) y clasificación exacta de errores", async () => {
+  mockAdminGeneralSession = true;
+  const p1 = dbState.personas[0].id;
+
+  // Insertar 2.350 créditos de $100 (= $235.000) -> 3 páginas de 1000
+  for (let i = 0; i < 2350; i++) {
+    dbState.movimientos.push({
+      id: nextUuid(),
+      created_at: `2026-05-01T10:00:${String(i % 60).padStart(2, "0")}.000Z`,
+      persona_id: p1,
+      tipo: "CREDITO",
+      importe: 100,
+      concepto: `Mov ${i}`,
+      categoria: "OTRO",
+      responsable: "Admin",
+      referencia_origen: null,
+      reversion_de_id: null,
+      idempotency_key: `bulk-key-${String(i).padStart(6, "0")}`,
+      metadata: {},
+    });
+  }
+
+  const resFull = await saldosActions.obtenerSaldosAdminGeneralAction();
+  assert.equal(resFull.ok, true);
+  assert.equal(resFull.totalesGlobales.saldoDisponibleTotal, 235000);
+  const rP1 = resFull.resumenes.find((r) => r.persona.id === p1);
+  assert.equal(rP1.cantidadMovimientos, 2350);
+  assert.equal(rP1.saldoDisponible, 235000);
+
+  // Si falla la página 2 (offset 1000), NO debe devolver saldo parcial ni migracionPendiente
+  dbState.failOnRangeFrom.saldos_movimientos = 1000;
+  const resMidFail = await saldosActions.obtenerSaldosAdminGeneralAction();
+  assert.equal(resMidFail.ok, false);
+  assert.equal(resMidFail.errorTipo, "CONEXION");
+  assert.notEqual(resMidFail.migracionPendiente, true);
+  dbState.failOnRangeFrom = {};
+
+  // Error 42P01 -> sí es MIGRACION_PENDIENTE
+  dbState.tableErrors.personas = { code: "42P01", message: 'relation "public.personas" does not exist' };
+  const resMig = await saldosActions.obtenerSaldosAdminGeneralAction();
+  assert.equal(resMig.ok, true);
+  assert.equal(resMig.migracionPendiente, true);
+  assert.equal(resMig.errorTipo, "MIGRACION_PENDIENTE");
+
+  // Error 42501 -> PERMISOS (nunca migracionPendiente)
+  dbState.tableErrors.personas = { code: "42501", message: "permission denied for table personas" };
+  const resPerm = await saldosActions.obtenerSaldosAdminGeneralAction();
+  assert.equal(resPerm.ok, false);
+  assert.equal(resPerm.errorTipo, "PERMISOS");
+  assert.notEqual(resPerm.migracionPendiente, true);
+});
+
+await runTest("[H-04] Preview consulta idempotency_key filtrando por .in() acotado al lote", async () => {
+  mockAdminGeneralSession = true;
+  const csv = [
+    "Marca temporal,Nombre y apellido del animador/a,DNI,Etapa,¿Cuántas cajas de VERDURA?,¿Cuántas cajas de POLLO?,Total,Monto,Ganacia para c/u,Comprobante",
+    "2/05/2026 10:00:00,Sofía Pérez,40000001,4ta etapa,2,2,4,$60.000,$12.200,",
+  ].join("\n");
+
+  const res = await saldosActions.previsualizarCsvRaviolesAction(csv);
+  assert.equal(res.ok, true);
+  const inCall = dbState.inQueriesLog.find(
+    (q) => q.table === "saldos_movimientos" && q.col === "idempotency_key",
+  );
+  assert.ok(inCall, "Debe consultar saldos_movimientos con .in('idempotency_key', ...)");
+  assert.equal(inCall.count, 1);
+});
+
+await runTest("[H-05] Lectura local de CSV bloqueada explícitamente cuando NODE_ENV === 'production'", async () => {
+  mockAdminGeneralSession = true;
+  const prevEnv = process.env.NODE_ENV;
+  try {
+    process.env.NODE_ENV = "production";
+    const res = await saldosActions.previsualizarCsvRaviolesLocalAction();
+    assert.equal(res.ok, false);
+    assert.match(res.error, /deshabilitada en producción/i);
+  } finally {
+    process.env.NODE_ENV = prevEnv;
+  }
+});
+
+await runTest("[H-06] Alta manual de persona sin inscripción con validación de sesión, DNI y duplicados", async () => {
+  mockAdminGeneralSession = false;
+  const unauth = await saldosActions.crearPersonaAdminGeneralAction({
+    dni: "45000001",
+    apellido: "Nuevo",
+    nombre: "Animador",
+  });
+  assert.equal(unauth.ok, false);
+
+  mockAdminGeneralSession = true;
+  const okRes = await saldosActions.crearPersonaAdminGeneralAction({
+    dni: "45.000.001",
+    apellido: "Nuevo",
+    nombre: "Animador",
+    etapaReferencia: "Animadores",
+  });
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.persona.dni, "45000001");
+
+  // Duplicado rechazado
+  const dupRes = await saldosActions.crearPersonaAdminGeneralAction({
+    dni: "45000001",
+    apellido: "Otro",
+    nombre: "Nombre",
+  });
+  assert.equal(dupRes.ok, false);
+  assert.match(dupRes.error, /ya existe/i);
 });
 
 console.log(`\n✅ TODAS LAS PRUEBAS DE SALDOS A FAVOR PASARON (${passed} casos)\n`);

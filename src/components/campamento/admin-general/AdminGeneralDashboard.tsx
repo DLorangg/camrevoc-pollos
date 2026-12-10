@@ -27,6 +27,7 @@ import type {
   InscriptoAdminGeneral,
   MetricasAdminGeneral,
   ResumenSaldoPersona,
+  TipoErrorCargaSaldos,
 } from "@/types/campamento";
 import { formatPrecio } from "@/config/campamento";
 import { logoutAdminGeneral } from "@/app/campamento/actions/admin-general-auth";
@@ -58,6 +59,9 @@ interface AdminGeneralDashboardProps {
     saldoDisponibleTotal: number;
   };
   saldosMigracionPendiente?: boolean;
+  saldosError?: string | null;
+  saldosErrorTipo?: TipoErrorCargaSaldos | null;
+  permitirCsvLocal?: boolean;
 }
 
 type TabAdminGeneral = "NOMINA" | "GALERIAS" | "BAJAS" | "SALDOS";
@@ -134,6 +138,9 @@ export default function AdminGeneralDashboard({
     saldoDisponibleTotal: 0,
   },
   saldosMigracionPendiente = false,
+  saldosError = null,
+  saldosErrorTipo = null,
+  permitirCsvLocal = false,
 }: AdminGeneralDashboardProps) {
   const router = useRouter();
 
@@ -558,7 +565,7 @@ export default function AdminGeneralDashboard({
                 </h1>
                 <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] sm:text-xs font-bold text-emerald-900">
                   <ShieldCheck className="h-3 w-3 text-emerald-700" />
-                  Solo Lectura
+                  Tesorería y Gestión
                 </span>
               </div>
               <p className="text-[11px] text-slate-500 hidden sm:block">
@@ -755,6 +762,9 @@ export default function AdminGeneralDashboard({
             resumenes={saldosResumenes}
             totalesGlobales={saldosTotales}
             migracionPendiente={saldosMigracionPendiente}
+            errorCarga={saldosError}
+            errorTipo={saldosErrorTipo}
+            permitirCsvLocal={permitirCsvLocal}
           />
         ) : tabActual === "BAJAS" ? (
           <section className="space-y-4">

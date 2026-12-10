@@ -288,6 +288,7 @@ DECLARE
   v_idem TEXT;
   v_ref TEXT;
   v_existing_id UUID;
+  v_existing_persona_id UUID;
   v_saldo_actual BIGINT;
   v_nuevo_id UUID;
 BEGIN
@@ -348,13 +349,17 @@ BEGIN
   FROM public.saldos_movimientos AS m
   WHERE m.persona_id = p_persona_id;
 
-  -- Idempotencia: si la clave ya fue registrada, devolver éxito sin duplicar
-  SELECT m.id
-    INTO v_existing_id
+  -- Idempotencia: si la clave ya fue registrada, verificar que pertenezca a la misma persona
+  SELECT m.id, m.persona_id
+    INTO v_existing_id, v_existing_persona_id
   FROM public.saldos_movimientos AS m
   WHERE m.idempotency_key = v_idem;
 
   IF FOUND THEN
+    IF v_existing_persona_id <> p_persona_id THEN
+      RETURN QUERY SELECT FALSE, 'IDEMPOTENCY_KEY_CONFLICT'::TEXT, FALSE, NULL::UUID, v_saldo_actual;
+      RETURN;
+    END IF;
     RETURN QUERY SELECT TRUE, NULL::TEXT, TRUE, v_existing_id, v_saldo_actual;
     RETURN;
   END IF;
@@ -576,6 +581,7 @@ DECLARE
   v_acreditados INTEGER := 0;
   v_omitidos INTEGER := 0;
   v_total BIGINT := 0;
+  v_existing_persona_id UUID;
 BEGIN
   v_responsable := pg_catalog.btrim(COALESCE(p_responsable, ''));
   IF pg_catalog.length(v_responsable) < 2 OR pg_catalog.length(v_responsable) > 120 THEN
@@ -624,6 +630,15 @@ BEGIN
     PERFORM 1 FROM public.personas AS per WHERE per.id = v_persona_id FOR UPDATE;
     IF NOT FOUND THEN
       RAISE EXCEPTION 'PERSONA_NOT_FOUND' USING ERRCODE = '22023';
+    END IF;
+
+    SELECT m.persona_id
+      INTO v_existing_persona_id
+    FROM public.saldos_movimientos AS m
+    WHERE m.idempotency_key = v_idem;
+
+    IF FOUND AND v_existing_persona_id <> v_persona_id THEN
+      RAISE EXCEPTION 'IDEMPOTENCY_KEY_CONFLICT' USING ERRCODE = '23505';
     END IF;
 
     INSERT INTO public.saldos_movimientos (

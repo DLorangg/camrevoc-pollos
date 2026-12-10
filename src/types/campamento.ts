@@ -267,6 +267,12 @@ export interface ResumenSaldoPersona {
   movimientosRevertidosIds: string[];
 }
 
+export type TipoErrorCargaSaldos =
+  | "MIGRACION_PENDIENTE"
+  | "PERMISOS"
+  | "CONEXION"
+  | "INESPERADO";
+
 export type EstadoCoincidenciaRavioles =
   | "COINCIDENCIA_EXACTA"
   | "COINCIDENCIA_DUDOSA"
@@ -293,8 +299,10 @@ export interface FilaPreviewRavioles {
   referenciaOrigen: string | null;
   idempotencyKey: string | null;
   yaAcreditado: boolean;
-  /** true solo si es COINCIDENCIA_EXACTA y aún no acreditado (las dudosas requieren aprobación explícita) */
+  /** true solo si es COINCIDENCIA_EXACTA y aún no acreditado (las dudosas y repetidas requieren aprobación explícita) */
   seleccionablePorDefecto: boolean;
+  /** true cuando existen dos o más filas con exactamente el mismo contenido en el CSV */
+  esFilaIdenticaDuplicada?: boolean;
 }
 
 export interface PreviewImportacionRavioles {

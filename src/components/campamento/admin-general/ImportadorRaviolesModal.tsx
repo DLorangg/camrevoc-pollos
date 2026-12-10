@@ -21,6 +21,7 @@ import { formatPrecio } from "@/config/campamento";
 
 interface ImportadorRaviolesModalProps {
   onClose: () => void;
+  permitirCsvLocal?: boolean;
 }
 
 const BADGE_ESTADO: Record<EstadoCoincidenciaRavioles, { label: string; cls: string }> = {
@@ -46,7 +47,10 @@ const BADGE_ESTADO: Record<EstadoCoincidenciaRavioles, { label: string; cls: str
   },
 };
 
-export default function ImportadorRaviolesModal({ onClose }: ImportadorRaviolesModalProps) {
+export default function ImportadorRaviolesModal({
+  onClose,
+  permitirCsvLocal = false,
+}: ImportadorRaviolesModalProps) {
   const router = useRouter();
   const [csvText, setCsvText] = useState<string>("");
   const [preview, setPreview] = useState<PreviewImportacionRavioles | null>(null);
@@ -202,15 +206,17 @@ export default function ImportadorRaviolesModal({ onClose }: ImportadorRaviolesM
               />
             </div>
 
-            <button
-              type="button"
-              onClick={handleCargarLocal}
-              disabled={isPending}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer disabled:opacity-50"
-            >
-              {isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-              Previsualizar CSV local (private-data)
-            </button>
+            {permitirCsvLocal && (
+              <button
+                type="button"
+                onClick={handleCargarLocal}
+                disabled={isPending}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-white px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer disabled:opacity-50"
+              >
+                {isPending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
+                Previsualizar CSV local (dev)
+              </button>
+            )}
           </div>
 
           {errorMsg && (
@@ -297,7 +303,9 @@ export default function ImportadorRaviolesModal({ onClose }: ImportadorRaviolesM
                       {preview.filas.map((f) => {
                         const badge = BADGE_ESTADO[f.estado];
                         const habilitable =
-                          (f.estado === "COINCIDENCIA_EXACTA" || f.estado === "COINCIDENCIA_DUDOSA") &&
+                          (f.estado === "COINCIDENCIA_EXACTA" ||
+                            f.estado === "COINCIDENCIA_DUDOSA" ||
+                            f.estado === "DNI_DUPLICADO") &&
                           Boolean(f.personaId) &&
                           !f.yaAcreditado;
 

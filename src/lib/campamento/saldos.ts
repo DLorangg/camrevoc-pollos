@@ -214,25 +214,47 @@ export function parseCsvRfc4180(text: string): string[][] {
   return rows.filter((r) => r.some((cell) => cell.trim() !== ""));
 }
 
-export function generarReferenciaOrigenRavioles(
-  periodo: string,
-  filaNumero: number,
-  dniNormalizado: string,
-): string {
-  return `ravioles:${periodo}:fila:${filaNumero}:dni:${dniNormalizado}`;
-}
-
-export function generarIdempotencyKeyRavioles(params: {
+export interface ParametrosHuellaRavioles {
   periodo: string;
-  filaNumero: number;
   dniNormalizado: string;
   importe: number;
-}): string {
+  fechaRegistro?: string | null;
+  cajasVerdura?: number | null;
+  cajasPollo?: number | null;
+  totalCajas?: number | null;
+  montoTotalVenta?: number | null;
+  occurrenceIndex?: number;
+}
+
+/**
+ * Construye una huella de contenido canónica independiente de la posición física
+ * de la fila (`filaNumero`) en el CSV.
+ * - Reordenar filas o quitar líneas vacías/resumen NO altera la huella.
+ * - Dos ventas distintas de la misma persona (distinta fecha, cajas o importe)
+ *   producen huellas distintas y pueden acreditarse ambas legítimamente.
+ */
+export function construirHuellaContenidoRavioles(params: ParametrosHuellaRavioles): string {
+  const fechaNorm = (params.fechaRegistro || "").trim().replace(/\s+/g, " ");
+  const v = params.cajasVerdura ?? "";
+  const p = params.cajasPollo ?? "";
+  const t = params.totalCajas ?? "";
+  const m = params.montoTotalVenta ?? "";
+  return `saldos_ravioles.v2|${params.periodo}|dni:${params.dniNormalizado}|fecha:${fechaNorm}|v:${v}|p:${p}|t:${t}|m:${m}|g:${params.importe}`;
+}
+
+export function generarReferenciaOrigenRavioles(params: ParametrosHuellaRavioles): string {
+  const occ = params.occurrenceIndex && params.occurrenceIndex > 0 ? params.occurrenceIndex : 1;
+  const shortHash = createHash("sha256")
+    .update(`${construirHuellaContenidoRavioles(params)}|occ:${occ}`, "utf8")
+    .digest("hex")
+    .slice(0, 12);
+  return `ravioles:${params.periodo}:${shortHash}`;
+}
+
+export function generarIdempotencyKeyRavioles(params: ParametrosHuellaRavioles): string {
+  const occ = params.occurrenceIndex && params.occurrenceIndex > 0 ? params.occurrenceIndex : 1;
   const hash = createHash("sha256")
-    .update(
-      `saldos_ravioles.v1|${params.periodo}|fila:${params.filaNumero}|dni:${params.dniNormalizado}|importe:${params.importe}`,
-      "utf8",
-    )
+    .update(`${construirHuellaContenidoRavioles(params)}|occ:${occ}`, "utf8")
     .digest("hex")
     .slice(0, 40);
   return `ravioles:${params.periodo}:${hash}`;
@@ -312,15 +334,32 @@ export function analizarCsvRavioles(params: {
     personasPorDni.set(norm.dni, arr);
   }
 
-  // Detectar DNIs duplicados dentro del propio CSV
+  // Detectar DNIs repetidos y filas con contenido idéntico dentro del propio CSV
   const conteoDniCsv = new Map<string, number>();
+  const conteoHuellaCsv = new Map<string, number>();
   for (const r of dataRows) {
+    if (idxTotal >= 0 && esFilaResumenPie(r, idxTotal)) continue;
     const norm = normalizarDniCsv(r[idxDni]);
+    const gan = parsearImporteEnteroArs(r[idxGanancia]);
     if (norm.ok && norm.dni) {
       conteoDniCsv.set(norm.dni, (conteoDniCsv.get(norm.dni) || 0) + 1);
+      if (gan && gan > 0) {
+        const huella = construirHuellaContenidoRavioles({
+          periodo: periodoDetectado,
+          dniNormalizado: norm.dni,
+          importe: gan,
+          fechaRegistro: idxFecha >= 0 ? (r[idxFecha] || "").trim() || null : null,
+          cajasVerdura: idxVerdura >= 0 ? parsearEnteroOpcional(r[idxVerdura]) : null,
+          cajasPollo: idxPollo >= 0 ? parsearEnteroOpcional(r[idxPollo]) : null,
+          totalCajas: idxTotal >= 0 ? parsearEnteroOpcional(r[idxTotal]) : null,
+          montoTotalVenta: idxMonto >= 0 ? parsearImporteEnteroArs(r[idxMonto]) : null,
+        });
+        conteoHuellaCsv.set(huella, (conteoHuellaCsv.get(huella) || 0) + 1);
+      }
     }
   }
 
+  const ocurrenciaHuellaVista = new Map<string, number>();
   const existentesSet = params.idempotencyKeysExistentes || new Set<string>();
   const filas: FilaPreviewRavioles[] = [];
 
@@ -358,6 +397,7 @@ export function analizarCsvRavioles(params: {
     let referenciaOrigen: string | null = null;
     let idempotencyKey: string | null = null;
     let yaAcreditado = false;
+    let esFilaIdenticaDuplicada = false;
 
     if (idxTotal >= 0 && esFilaResumenPie(r, idxTotal)) {
       estado = "REGISTRO_INCOMPLETO_O_INVALIDO";
@@ -371,53 +411,82 @@ export function analizarCsvRavioles(params: {
       estado = "REGISTRO_INCOMPLETO_O_INVALIDO";
       motivo = "Importe inválido o vacío en columna «Ganacia para c/u».";
       conteos.incompletoOInvalido++;
-    } else if ((conteoDniCsv.get(dniNormRes.dni) || 0) > 1) {
-      estado = "DNI_DUPLICADO";
-      motivo = "DNI repetido en más de una fila del CSV (requiere revisión manual).";
-      conteos.dniDuplicado++;
     } else {
+      const huellaParams: ParametrosHuellaRavioles = {
+        periodo: periodoDetectado,
+        dniNormalizado: dniNormRes.dni,
+        importe: gananciaIndividual,
+        fechaRegistro,
+        cajasVerdura,
+        cajasPollo,
+        totalCajas,
+        montoTotalVenta,
+      };
+      const huella = construirHuellaContenidoRavioles(huellaParams);
+      const occ = (ocurrenciaHuellaVista.get(huella) || 0) + 1;
+      ocurrenciaHuellaVista.set(huella, occ);
+      huellaParams.occurrenceIndex = occ;
+
+      const totalMismaHuella = conteoHuellaCsv.get(huella) || 1;
+      esFilaIdenticaDuplicada = totalMismaHuella > 1;
+      const esDniRepetidoEnCsv = (conteoDniCsv.get(dniNormRes.dni) || 0) > 1;
+
       const candidatas = personasPorDni.get(dniNormRes.dni) || [];
       if (candidatas.length === 0) {
-        estado = "PERSONA_NO_ENCONTRADA";
-        motivo = "No existe una persona registrada con este DNI (no se crea automáticamente).";
-        conteos.personaNoEncontrada++;
+        if (esDniRepetidoEnCsv) {
+          estado = "DNI_DUPLICADO";
+          motivo =
+            "DNI repetido en el CSV y sin registro en el padrón de personas (no se crea automáticamente).";
+          conteos.dniDuplicado++;
+        } else {
+          estado = "PERSONA_NO_ENCONTRADA";
+          motivo = "No existe una persona registrada con este DNI (no se crea automáticamente).";
+          conteos.personaNoEncontrada++;
+        }
       } else if (candidatas.length > 1) {
         estado = "COINCIDENCIA_DUDOSA";
-        motivo = "Múltiples personas coinciden con el DNI en el sistema (requiere resolución manual).";
+        motivo =
+          "Múltiples personas coinciden con el DNI en el sistema (requiere resolución manual).";
         conteos.coincidenciaDudosa++;
       } else {
         const persona = candidatas[0];
         personaId = persona.id;
         personaNombreSistema = `${persona.apellido}, ${persona.nombre}`;
-        referenciaOrigen = generarReferenciaOrigenRavioles(
-          periodoDetectado,
-          filaNumero,
-          dniNormRes.dni,
-        );
-        idempotencyKey = generarIdempotencyKeyRavioles({
-          periodo: periodoDetectado,
-          filaNumero,
-          dniNormalizado: dniNormRes.dni,
-          importe: gananciaIndividual,
-        });
+        referenciaOrigen = generarReferenciaOrigenRavioles(huellaParams);
+        idempotencyKey = generarIdempotencyKeyRavioles(huellaParams);
         yaAcreditado = existentesSet.has(idempotencyKey);
         if (yaAcreditado) conteos.yaAcreditados++;
 
-        const matchNombre = evaluarCoincidenciaNombre(nombreCsv, persona);
-        if (matchNombre === "EXACTA") {
-          estado = "COINCIDENCIA_EXACTA";
-          motivo = yaAcreditado
-            ? "Ya acreditado previamente (se omitirá por idempotencia)."
-            : "DNI y nombre verificados.";
-          conteos.coincidenciaExacta++;
-          if (!yaAcreditado) totalImporteExactas += gananciaIndividual;
-        } else {
-          estado = "COINCIDENCIA_DUDOSA";
-          motivo = yaAcreditado
-            ? "DNI coincide pero el nombre difiere; ya acreditado previamente."
-            : "DNI coincide pero el nombre del CSV difiere del padrón (requiere revisión explícita).";
-          conteos.coincidenciaDudosa++;
+        if (esDniRepetidoEnCsv) {
+          estado = "DNI_DUPLICADO";
+          if (yaAcreditado) {
+            motivo = "Múltiple registro para este DNI; esta venta ya fue acreditada previamente.";
+          } else if (esFilaIdenticaDuplicada) {
+            motivo =
+              "Fila con contenido idéntico a otra fila del archivo: verificá si son dos ventas legítimas o un duplicado antes de seleccionar.";
+          } else {
+            motivo =
+              "DNI repetido con datos distintos (posibles ventas legítimas separadas): requiere selección y confirmación explícita.";
+          }
+          conteos.dniDuplicado++;
           if (!yaAcreditado) totalImporteDudosas += gananciaIndividual;
+        } else {
+          const matchNombre = evaluarCoincidenciaNombre(nombreCsv, persona);
+          if (matchNombre === "EXACTA") {
+            estado = "COINCIDENCIA_EXACTA";
+            motivo = yaAcreditado
+              ? "Ya acreditado previamente (se omitirá por idempotencia)."
+              : "DNI y nombre verificados.";
+            conteos.coincidenciaExacta++;
+            if (!yaAcreditado) totalImporteExactas += gananciaIndividual;
+          } else {
+            estado = "COINCIDENCIA_DUDOSA";
+            motivo = yaAcreditado
+              ? "DNI coincide pero el nombre difiere; ya acreditado previamente."
+              : "DNI coincide pero el nombre del CSV difiere del padrón (requiere revisión explícita).";
+            conteos.coincidenciaDudosa++;
+            if (!yaAcreditado) totalImporteDudosas += gananciaIndividual;
+          }
         }
       }
     }
@@ -442,6 +511,7 @@ export function analizarCsvRavioles(params: {
       idempotencyKey,
       yaAcreditado,
       seleccionablePorDefecto: estado === "COINCIDENCIA_EXACTA" && !yaAcreditado,
+      esFilaIdenticaDuplicada,
     });
   }
 
@@ -458,4 +528,59 @@ export function analizarCsvRavioles(params: {
       filas,
     },
   };
+}
+
+/**
+ * Extrae las `idempotency_key` candidatas de un CSV de ravioles sin necesidad de
+ * consultar la tabla completa de movimientos en base de datos (H-04).
+ */
+export function extraerIdempotencyKeysCandidatasRavioles(csvText: string): string[] {
+  const rows = parseCsvRfc4180(csvText);
+  if (rows.length < 2) return [];
+
+  const headers = rows[0].map((h) => h.trim());
+  const idxDni = headers.findIndex((h) => /^dni$/i.test(h));
+  const idxFecha = headers.findIndex((h) => /marca temporal|fecha/i.test(h));
+  const idxVerdura = headers.findIndex((h) => /verdura/i.test(h));
+  const idxPollo = headers.findIndex((h) => /pollo/i.test(h));
+  const idxTotal = headers.findIndex((h) => /^total$/i.test(h));
+  const idxMonto = headers.findIndex((h) => /^monto$/i.test(h));
+  const idxGanancia = headers.findIndex((h) => /ganan?cia\s+para\s+c\/u/i.test(h));
+
+  if (idxDni < 0 || idxGanancia < 0) return [];
+
+  const dataRows = rows.slice(1);
+  const fechasValidas = dataRows
+    .map((r) => (idxFecha >= 0 ? (r[idxFecha] || "").trim() : ""))
+    .filter(Boolean);
+  const periodoDetectado = detectarPeriodoDesdeFechas(fechasValidas);
+
+  const ocurrenciaHuellaVista = new Map<string, number>();
+  const keys = new Set<string>();
+
+  for (const r of dataRows) {
+    if (idxTotal >= 0 && esFilaResumenPie(r, idxTotal)) continue;
+    const norm = normalizarDniCsv(r[idxDni]);
+    const gan = parsearImporteEnteroArs(r[idxGanancia]);
+    if (!norm.ok || !norm.dni || !gan || gan <= 0) continue;
+
+    const huellaParams: ParametrosHuellaRavioles = {
+      periodo: periodoDetectado,
+      dniNormalizado: norm.dni,
+      importe: gan,
+      fechaRegistro: idxFecha >= 0 ? (r[idxFecha] || "").trim() || null : null,
+      cajasVerdura: idxVerdura >= 0 ? parsearEnteroOpcional(r[idxVerdura]) : null,
+      cajasPollo: idxPollo >= 0 ? parsearEnteroOpcional(r[idxPollo]) : null,
+      totalCajas: idxTotal >= 0 ? parsearEnteroOpcional(r[idxTotal]) : null,
+      montoTotalVenta: idxMonto >= 0 ? parsearImporteEnteroArs(r[idxMonto]) : null,
+    };
+    const huella = construirHuellaContenidoRavioles(huellaParams);
+    const occ = (ocurrenciaHuellaVista.get(huella) || 0) + 1;
+    ocurrenciaHuellaVista.set(huella, occ);
+    huellaParams.occurrenceIndex = occ;
+
+    keys.add(generarIdempotencyKeyRavioles(huellaParams));
+  }
+
+  return Array.from(keys);
 }
