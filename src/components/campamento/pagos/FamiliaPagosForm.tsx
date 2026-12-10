@@ -135,6 +135,9 @@ export default function FamiliaPagosForm() {
     esEfectivo: boolean;
   } | null>(null);
   const saldoAttemptIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
+  const pendingSaldoUploadRetryRef = useRef<{ fingerprint: string; uploadAuthToken: string } | null>(
+    null,
+  );
 
   // Paso 4: Comprobante y datos de contacto
   const [comprobante, setComprobante] = useState<File | null>(null);
@@ -169,6 +172,7 @@ export default function FamiliaPagosForm() {
     setIncluirComplementoSaldo(true);
     setResumenExitoSaldo(null);
     saldoAttemptIdempotencyRef.current = null;
+    pendingSaldoUploadRetryRef.current = null;
 
     startBuscarPrincipal(async () => {
       try {
@@ -223,19 +227,24 @@ export default function FamiliaPagosForm() {
       });
   };
 
+  const deudaVigentePrincipal =
+    disponibilidadSaldo && typeof disponibilidadSaldo.deudaActual === "number" && disponibilidadSaldo.deudaActual > 0
+      ? disponibilidadSaldo.deudaActual
+      : inscriptoPrincipal?.saldoPendiente ?? 0;
+
   const handleToggleUsarSaldoFavor = (checked: boolean) => {
     setUsarSaldoFavor(checked);
     setErrorEnvio(null);
     if (!checked || !disponibilidadSaldo || !inscriptoPrincipal) {
       setMontoSaldoAplicar("");
       setIncluirComplementoSaldo(true);
-      if (inscriptoPrincipal && inscriptoPrincipal.saldoPendiente > 0) {
-        setMontoPrincipal(String(Math.trunc(inscriptoPrincipal.saldoPendiente)));
+      if (inscriptoPrincipal && deudaVigentePrincipal > 0) {
+        setMontoPrincipal(String(Math.trunc(deudaVigentePrincipal)));
       }
       return;
     }
     const maxAplicable = disponibilidadSaldo.saldoAplicableMaximo;
-    const remanente = Math.max(0, inscriptoPrincipal.saldoPendiente - maxAplicable);
+    const remanente = Math.max(0, deudaVigentePrincipal - maxAplicable);
     setMontoSaldoAplicar(String(maxAplicable));
     setIncluirComplementoSaldo(remanente > 0);
     setMontoPrincipal(remanente > 0 ? String(remanente) : "0");
@@ -253,7 +262,7 @@ export default function FamiliaPagosForm() {
     if (!inscriptoPrincipal || !disponibilidadSaldo) return;
     const n = Number(valor);
     const saldoVal = Number.isFinite(n) && n > 0 ? Math.min(Math.trunc(n), disponibilidadSaldo.saldoAplicableMaximo) : 0;
-    const remanente = Math.max(0, inscriptoPrincipal.saldoPendiente - saldoVal);
+    const remanente = Math.max(0, deudaVigentePrincipal - saldoVal);
     if (remanente === 0) {
       setIncluirComplementoSaldo(false);
       setMontoPrincipal("0");
@@ -398,7 +407,7 @@ export default function FamiliaPagosForm() {
   const desgloseSaldo =
     usarSaldoActivo && inscriptoPrincipal && disponibilidadSaldo
       ? calcularDesglosePagoConSaldo({
-          deudaActual: inscriptoPrincipal.saldoPendiente,
+          deudaActual: deudaVigentePrincipal,
           saldoAplicableMaximo: disponibilidadSaldo.saldoAplicableMaximo,
           montoSaldoSolicitado: montoSaldoValido,
           montoComplementoSolicitado: montoComplementoSaldoValido,
@@ -545,9 +554,9 @@ export default function FamiliaPagosForm() {
         }
       }
 
-      if (montoSaldoNum + complementoFinal > inscriptoPrincipal.saldoPendiente) {
+      if (montoSaldoNum + complementoFinal > deudaVigentePrincipal) {
         setErrorEnvio(
-          `La suma del saldo a aplicar (${formatPrecio(montoSaldoNum)}) y el complemento (${formatPrecio(complementoFinal)}) supera la deuda actual del campamento (${formatPrecio(inscriptoPrincipal.saldoPendiente)}).`,
+          `La suma del saldo a aplicar (${formatPrecio(montoSaldoNum)}) y el complemento (${formatPrecio(complementoFinal)}) supera la deuda actual del campamento (${formatPrecio(deudaVigentePrincipal)}).`,
         );
         return;
       }
@@ -606,6 +615,7 @@ export default function FamiliaPagosForm() {
 
             if (res.ok) {
               saldoAttemptIdempotencyRef.current = null;
+    pendingSaldoUploadRetryRef.current = null;
               setResumenExitoSaldo({
                 montoSaldo: montoSaldoNum,
                 montoComplemento: 0,
@@ -632,6 +642,30 @@ export default function FamiliaPagosForm() {
             return;
           }
 
+          const fullRetryFp = `${attemptFp}:${fileMeta.sha256}`;
+          if (pendingSaldoUploadRetryRef.current?.fingerprint === fullRetryFp) {
+            setFaseEnvio("confirmando");
+            const retryConfirmRes = await confirmarSolicitudPagoSaldoConComplemento(
+              pendingSaldoUploadRetryRef.current.uploadAuthToken,
+            );
+            if (retryConfirmRes.ok) {
+              saldoAttemptIdempotencyRef.current = null;
+              pendingSaldoUploadRetryRef.current = null;
+              setResumenExitoSaldo({
+                montoSaldo: montoSaldoNum,
+                montoComplemento: complementoFinal,
+                esEfectivo,
+              });
+              setExito(true);
+            } else {
+              setErrorEnvio(
+                retryConfirmRes.error ||
+                  "Ocurrió un error al confirmar la solicitud con saldo a favor. Intentá nuevamente.",
+              );
+            }
+            return;
+          }
+
           const prepRes = await prepararSolicitudPagoSaldoConComplemento({
             dni: inscriptoPrincipal.dni,
             pagoToken: inscriptoPrincipal.pagoToken,
@@ -653,6 +687,7 @@ export default function FamiliaPagosForm() {
 
           if (prepRes.ok && prepRes.yaRegistrado) {
             saldoAttemptIdempotencyRef.current = null;
+            pendingSaldoUploadRetryRef.current = null;
             setResumenExitoSaldo({
               montoSaldo: montoSaldoNum,
               montoComplemento: complementoFinal,
@@ -705,12 +740,18 @@ export default function FamiliaPagosForm() {
             return;
           }
 
+          pendingSaldoUploadRetryRef.current = {
+            fingerprint: fullRetryFp,
+            uploadAuthToken: prepRes.uploadAuthToken,
+          };
+
           setFaseEnvio("confirmando");
           const confirmRes = await confirmarSolicitudPagoSaldoConComplemento(
             prepRes.uploadAuthToken,
           );
           if (confirmRes.ok) {
             saldoAttemptIdempotencyRef.current = null;
+            pendingSaldoUploadRetryRef.current = null;
             setResumenExitoSaldo({
               montoSaldo: montoSaldoNum,
               montoComplemento: complementoFinal,
@@ -1445,7 +1486,7 @@ export default function FamiliaPagosForm() {
 
           {!cargandoSaldo &&
             disponibilidadSaldo?.tieneSaldoDisponible &&
-            inscriptoPrincipal.saldoPendiente > 0 && (
+            deudaVigentePrincipal > 0 && (
               <section className="rounded-3xl border-2 border-emerald-300 bg-emerald-50/50 p-6 sm:p-7 shadow-xs space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-2.5">
@@ -1460,7 +1501,7 @@ export default function FamiliaPagosForm() {
                         Podés aplicar hasta{" "}
                         <strong>{formatPrecio(disponibilidadSaldo.saldoAplicableMaximo)}</strong> a
                         la cuota de Campamento {inscriptoPrincipal.destino} (adeudado:{" "}
-                        {formatPrecio(inscriptoPrincipal.saldoPendiente)}).
+                        {formatPrecio(deudaVigentePrincipal)}).
                       </p>
                     </div>
                   </div>
@@ -1530,7 +1571,7 @@ export default function FamiliaPagosForm() {
                           <div className="flex justify-between text-slate-600">
                             <span>Adeudado del campamento ({inscriptoPrincipal.destino}):</span>
                             <span className="font-bold text-slate-800">
-                              {formatPrecio(inscriptoPrincipal.saldoPendiente)}
+                              {formatPrecio(deudaVigentePrincipal)}
                             </span>
                           </div>
                           <div className="flex justify-between text-emerald-700">
@@ -1729,7 +1770,7 @@ export default function FamiliaPagosForm() {
                         min="1"
                         max={
                           usarSaldoActivo
-                            ? Math.max(1, inscriptoPrincipal.saldoPendiente - montoSaldoValido)
+                            ? Math.max(1, deudaVigentePrincipal - montoSaldoValido)
                             : MAX_MONTO_PARTICIPANTE
                         }
                         step="1"
@@ -1739,7 +1780,7 @@ export default function FamiliaPagosForm() {
                         onChange={(e) => setMontoPrincipal(e.target.value)}
                         placeholder={`Saldo restante: ${
                           usarSaldoActivo
-                            ? Math.max(0, inscriptoPrincipal.saldoPendiente - montoSaldoValido)
+                            ? Math.max(0, deudaVigentePrincipal - montoSaldoValido)
                             : inscriptoPrincipal.saldoPendiente
                         }`}
                         className="w-full rounded-xl border border-slate-300 bg-white py-2 px-3.5 text-sm font-bold text-slate-900 shadow-2xs focus:border-[#009B4D] focus:outline-none focus:ring-2 focus:ring-[#009B4D]/20 disabled:bg-slate-50"

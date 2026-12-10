@@ -19,10 +19,15 @@ const dbState = {
   personas: [],
   inscriptos: [],
   pagos: [],
+  devoluciones: [],
   movimientos: [],
   solicitudes: [],
   storageFiles: new Map(),
   removedFiles: [],
+  simulateCommitThenTransportError: false,
+  simulateReconcileReadError: false,
+  simulateMovSelectError: false,
+  rateLimitBehavior: "allow", // "allow" | "deny_consultar_saldo" | "invalid_scope_consultar_saldo"
 };
 
 let seq = 1;
@@ -49,6 +54,11 @@ function resetDb() {
   mockAdminGeneralSession = false;
   dbState.storageFiles = new Map();
   dbState.removedFiles = [];
+  dbState.devoluciones = [];
+  dbState.simulateCommitThenTransportError = false;
+  dbState.simulateReconcileReadError = false;
+  dbState.simulateMovSelectError = false;
+  dbState.rateLimitBehavior = "allow";
   dbState.personas = [
     {
       id: "11111111-1111-4111-8111-111111111111",
@@ -133,6 +143,7 @@ function getTable(name) {
   if (name === "personas") return dbState.personas;
   if (name === "inscriptos") return dbState.inscriptos;
   if (name === "pagos") return dbState.pagos;
+  if (name === "devoluciones") return dbState.devoluciones;
   if (name === "saldos_movimientos") return dbState.movimientos;
   if (name === "solicitudes_pago_saldo") return dbState.solicitudes;
   return [];
@@ -163,6 +174,12 @@ function makeQuery(table) {
       return builder;
     },
     then(resolve) {
+      if (table === "solicitudes_pago_saldo" && dbState.simulateReconcileReadError) {
+        return resolve({ data: null, error: { code: "57014", message: "query timeout" } });
+      }
+      if (table === "saldos_movimientos" && dbState.simulateMovSelectError) {
+        return resolve({ data: null, error: { code: "57014", message: "transient read error" } });
+      }
       let rows = getTable(table).filter((r) => filters.every((fn) => fn(r)));
       if (rangeBounds) rows = rows.slice(rangeBounds[0], rangeBounds[1] + 1);
       if (wantMaybeSingle) {
@@ -218,6 +235,18 @@ const mockSupabaseClient = {
   },
   async rpc(fnName, params) {
     if (fnName === "campa_check_and_increment_rate_limit") {
+      if (
+        dbState.rateLimitBehavior === "deny_consultar_saldo" &&
+        String(params.p_scope || "").startsWith("familia_consultar_saldo_")
+      ) {
+        return { data: [{ allowed: false, remaining: 0, retry_after_seconds: 900 }], error: null };
+      }
+      if (
+        dbState.rateLimitBehavior === "invalid_scope_consultar_saldo" &&
+        String(params.p_scope || "").startsWith("familia_consultar_saldo_")
+      ) {
+        return { data: null, error: { code: "22023", message: "INVALID_RATE_LIMIT_SCOPE" } };
+      }
       return { data: [{ allowed: true }], error: null };
     }
 
@@ -293,8 +322,10 @@ const mockSupabaseClient = {
         es_efectivo: params.p_es_efectivo,
         recibido_por: params.p_recibido_por,
         comprobante_url: params.p_comprobante_url,
+        comprobante_sha256: params.p_comprobante_sha256 ?? null,
         contacto_telefono: params.p_contacto_telefono,
         observaciones: params.p_observaciones,
+        metadata: params.p_metadata ?? {},
         estado: "PENDIENTE",
         idempotency_key: params.p_idempotency_key,
         saldo_movimiento_id: null,
@@ -303,6 +334,12 @@ const mockSupabaseClient = {
         reversion_movimiento_id: null,
       };
       dbState.solicitudes.push(sol);
+      if (dbState.simulateCommitThenTransportError) {
+        return {
+          data: null,
+          error: { message: "upstream network timeout after commit" },
+        };
+      }
       return {
         data: [
           {
@@ -721,6 +758,316 @@ await runTest("6. Solicitud duplicada idempotente y solicitud rechazada (sin imp
   assert.equal(rej.ok, true);
   assert.equal(getSaldoPersona("22222222-2222-4222-8222-222222222222"), 35000);
   assert.equal(getDeudaInscripto("aaaa0002-2222-4222-8222-222222222222"), 150000);
+});
+
+await runTest("7. A-01: reintento con mismo uploadAuthToken NO borra comprobante válido; segundo upload competidor sí borra su huérfano", async () => {
+  const { createHash } = await import("node:crypto");
+  const fakePdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Test 7 >>\nendobj\n%%EOF\n");
+  const sha256 = createHash("sha256").update(fakePdf).digest("hex");
+  const cabeceraHex = fakePdf.subarray(0, 16).toString("hex");
+
+  const lookup = await familiaPagos.buscarInscriptoPorDni("40000002");
+  const prep1 = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000002",
+    pagoToken: lookup.inscripto.pagoToken,
+    montoSaldo: 35000,
+    montoComplemento: 115000,
+    esEfectivo: false,
+    telefono: "2994442222",
+    archivo: {
+      nombre: "comprobante-a01.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "a01-retry-stable-0001",
+  });
+  assert.equal(prep1.ok, true);
+  const storagePath1 = prep1.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+  dbState.storageFiles.set(storagePath1, fakePdf);
+
+  const conf1 = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(prep1.uploadAuthToken);
+  assert.equal(conf1.ok, true);
+  assert.equal(conf1.yaRegistrado, false);
+  assert.equal(dbState.removedFiles.length, 0);
+  assert.equal(dbState.storageFiles.has(storagePath1), true);
+
+  // Reintento exactamente con el mismo token (simulando timeout HTTP al volver al cliente)
+  const confRetry = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(prep1.uploadAuthToken);
+  assert.equal(confRetry.ok, true);
+  assert.equal(confRetry.yaRegistrado, true);
+  assert.equal(dbState.removedFiles.length, 0, "Jamás debe borrarse el comprobante referenciado en la solicitud ganadora");
+  assert.equal(dbState.storageFiles.has(storagePath1), true);
+
+  // Segundo token competidor con la misma idempotencyKey (pre-emitido antes del primer commit)
+  // Forzamos una preparación previa sobre otro inscripto limpio para probar carrera de dos tokens competidores
+  resetDb();
+  const lookup2 = await familiaPagos.buscarInscriptoPorDni("40000002");
+  const prepA = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000002",
+    pagoToken: lookup2.inscripto.pagoToken,
+    montoSaldo: 35000,
+    montoComplemento: 115000,
+    esEfectivo: false,
+    archivo: {
+      nombre: "comp-a.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "a01-compete-0001",
+  });
+  const prepB = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000002",
+    pagoToken: lookup2.inscripto.pagoToken,
+    montoSaldo: 35000,
+    montoComplemento: 115000,
+    esEfectivo: false,
+    archivo: {
+      nombre: "comp-b.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "a01-compete-0001",
+  });
+  assert.equal(prepA.ok, true);
+  assert.equal(prepB.ok, true);
+  const pathA = prepA.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+  const pathB = prepB.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+  assert.notEqual(pathA, pathB);
+  dbState.storageFiles.set(pathA, fakePdf);
+  dbState.storageFiles.set(pathB, fakePdf);
+
+  const winA = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(prepA.uploadAuthToken);
+  assert.equal(winA.ok, true);
+  assert.equal(winA.yaRegistrado, false);
+
+  const loseB = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(prepB.uploadAuthToken);
+  assert.equal(loseB.ok, true);
+  assert.equal(loseB.yaRegistrado, true);
+  assert.equal(dbState.storageFiles.has(pathA), true, "El comprobante ganador A permanece intacto");
+  assert.equal(dbState.storageFiles.has(pathB), false, "El comprobante huérfano perdedor B se limpia");
+  assert.deepEqual(dbState.removedFiles, [pathB]);
+});
+
+await runTest("8. A-01: timeout post-COMMIT reconcilia ok=true sin borrar archivo; si falla la lectura de reconciliación tampoco borra", async () => {
+  const { createHash } = await import("node:crypto");
+  const fakePdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Test 8 >>\nendobj\n%%EOF\n");
+  const sha256 = createHash("sha256").update(fakePdf).digest("hex");
+  const cabeceraHex = fakePdf.subarray(0, 16).toString("hex");
+
+  const lookup = await familiaPagos.buscarInscriptoPorDni("40000002");
+  const prep = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000002",
+    pagoToken: lookup.inscripto.pagoToken,
+    montoSaldo: 35000,
+    montoComplemento: 115000,
+    esEfectivo: false,
+    archivo: {
+      nombre: "timeout-ok.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "a01-timeout-post-commit-1",
+  });
+  const storagePath = prep.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+  dbState.storageFiles.set(storagePath, fakePdf);
+
+  dbState.simulateCommitThenTransportError = true;
+  const conf = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(prep.uploadAuthToken);
+  assert.equal(conf.ok, true, "Debe reconciliar el commit confirmado tras error de transporte");
+  assert.equal(conf.yaRegistrado, true);
+  assert.equal(dbState.removedFiles.length, 0);
+  assert.equal(dbState.storageFiles.has(storagePath), true);
+
+  // Ahora simulamos error de transporte + error de lectura al reconciliar -> conservador, NUNCA borra
+  resetDb();
+  const lookup2 = await familiaPagos.buscarInscriptoPorDni("40000002");
+  const prep2 = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000002",
+    pagoToken: lookup2.inscripto.pagoToken,
+    montoSaldo: 35000,
+    montoComplemento: 115000,
+    esEfectivo: false,
+    archivo: {
+      nombre: "timeout-ambiguous.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "a01-timeout-ambiguous-2",
+  });
+  const storagePath2 = prep2.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+  dbState.storageFiles.set(storagePath2, fakePdf);
+
+  dbState.simulateCommitThenTransportError = true;
+  dbState.simulateReconcileReadError = true;
+  const conf2 = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(prep2.uploadAuthToken);
+  assert.equal(conf2.ok, false);
+  assert.equal(dbState.removedFiles.length, 0, "Ante lectura ambigua jamás debe eliminar el comprobante");
+  assert.equal(dbState.storageFiles.has(storagePath2), true);
+});
+
+await runTest("9. A-04: misma idempotencyKey cliente entre dos participantes NO colisiona ni devuelve falso yaRegistrado", async () => {
+  const { createHash } = await import("node:crypto");
+  const fakePdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Test 9 >>\nendobj\n%%EOF\n");
+  const sha256 = createHash("sha256").update(fakePdf).digest("hex");
+  const cabeceraHex = fakePdf.subarray(0, 16).toString("hex");
+  const sharedClientKey = "shared-client-key-0001";
+
+  const lookupA = await familiaPagos.buscarInscriptoPorDni("40000001");
+  const solA = await familiaPagos.solicitarPagoSoloSaldoFamilia({
+    dni: "40000001",
+    pagoToken: lookupA.inscripto.pagoToken,
+    montoSaldo: 200000,
+    idempotencyKey: sharedClientKey,
+  });
+  assert.equal(solA.ok, true);
+  assert.equal(solA.yaRegistrado, false);
+
+  // Participante B usa EXACTAMENTE la misma idempotencyKey cliente
+  const lookupB = await familiaPagos.buscarInscriptoPorDni("40000002");
+  const solB = await familiaPagos.solicitarPagoSoloSaldoFamilia({
+    dni: "40000002",
+    pagoToken: lookupB.inscripto.pagoToken,
+    montoSaldo: 35000,
+    idempotencyKey: sharedClientKey,
+  });
+  assert.equal(solB.ok, true);
+  assert.equal(solB.yaRegistrado, false, "Participante B debe crear su propia solicitud y nunca recibir yaRegistrado de A");
+  assert.equal(dbState.solicitudes.length, 2);
+  assert.notEqual(dbState.solicitudes[0].idempotency_key, dbState.solicitudes[1].idempotency_key);
+
+  // También en flujo prepararSolicitudPagoSaldoConComplemento
+  resetDb();
+  const lA2 = await familiaPagos.buscarInscriptoPorDni("40000001");
+  const pA2 = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000001",
+    pagoToken: lA2.inscripto.pagoToken,
+    montoSaldo: 50000,
+    montoComplemento: 150000,
+    esEfectivo: false,
+    archivo: {
+      nombre: "a.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "shared-prep-key-0001",
+  });
+  assert.equal(pA2.ok, true);
+  const pathA2 = pA2.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+  dbState.storageFiles.set(pathA2, fakePdf);
+  const cA2 = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(pA2.uploadAuthToken);
+  assert.equal(cA2.ok, true);
+
+  const lB2 = await familiaPagos.buscarInscriptoPorDni("40000002");
+  const pB2 = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+    dni: "40000002",
+    pagoToken: lB2.inscripto.pagoToken,
+    montoSaldo: 35000,
+    montoComplemento: 115000,
+    esEfectivo: false,
+    archivo: {
+      nombre: "b.pdf",
+      tamanoBytes: fakePdf.byteLength,
+      tipoDeclarado: "application/pdf",
+      sha256,
+      cabeceraHex,
+    },
+    idempotencyKey: "shared-prep-key-0001",
+  });
+  assert.equal(pB2.ok, true);
+  assert.equal(Boolean(pB2.yaRegistrado), false, "Participante B no debe heredar yaRegistrado de A en pre-check");
+  assert.ok(pB2.signedUploadUrl && pB2.uploadAuthToken);
+});
+
+await runTest("10. A-03: revertirMovimientoSaldoAction falla cerrado si falla la lectura de verificación del movimiento", async () => {
+  mockAdminGeneralSession = true;
+  dbState.simulateMovSelectError = true;
+  const movBefore = dbState.movimientos.length;
+  const res = await saldosActions.revertirMovimientoSaldoAction({
+    movimientoId: dbState.movimientos[0].id,
+    motivo: "Prueba fail-closed",
+    responsable: "Admin",
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /verificar el origen/i);
+  assert.equal(dbState.movimientos.length, movBefore, "No debe ejecutar la RPC si falló la lectura previa");
+});
+
+await runTest("11. M-01 y M-05: rate limit y degradación pre-M9 en consultarDisponibilidad + detección SHA-256 duplicado en admin", async () => {
+  const lookup = await familiaPagos.buscarInscriptoPorDni("40000002");
+
+  // M-01: rate limit alcanzado
+  dbState.rateLimitBehavior = "deny_consultar_saldo";
+  const rl = await familiaPagos.consultarDisponibilidadSaldoCampamento({
+    dni: "40000002",
+    pagoToken: lookup.inscripto.pagoToken,
+  });
+  assert.equal(rl.ok, false);
+  assert.match(rl.error, /demasiados intentos/i);
+
+  // M-01: base pre-M9 (CHECK de scopes todavía en 12) -> degradación segura a migracionPendiente=true
+  dbState.rateLimitBehavior = "invalid_scope_consultar_saldo";
+  const preM9 = await familiaPagos.consultarDisponibilidadSaldoCampamento({
+    dni: "40000002",
+    pagoToken: lookup.inscripto.pagoToken,
+  });
+  assert.equal(preM9.ok, true);
+  assert.equal(preM9.migracionPendiente, true);
+  assert.equal(preM9.disponibilidad.tieneSaldoDisponible, false);
+  assert.equal(preM9.disponibilidad.saldoAplicableMaximo, 0);
+
+  // M-05: dos solicitudes activas con el mismo comprobante_sha256 -> alerta comprobanteDuplicadoCount=2
+  dbState.rateLimitBehavior = "allow";
+  const { createHash } = await import("node:crypto");
+  const dupPdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /DupM05 >>\nendobj\n%%EOF\n");
+  const sha = createHash("sha256").update(dupPdf).digest("hex");
+  const hdr = dupPdf.subarray(0, 16).toString("hex");
+
+  for (const [dni, montoSaldo, montoComp, key] of [
+    ["40000001", 50000, 150000, "m05-dup-a-0001"],
+    ["40000002", 35000, 115000, "m05-dup-b-0001"],
+  ]) {
+    const l = await familiaPagos.buscarInscriptoPorDni(dni);
+    const p = await familiaPagos.prepararSolicitudPagoSaldoConComplemento({
+      dni,
+      pagoToken: l.inscripto.pagoToken,
+      montoSaldo,
+      montoComplemento: montoComp,
+      esEfectivo: false,
+      archivo: {
+        nombre: `${dni}.pdf`,
+        tamanoBytes: dupPdf.byteLength,
+        tipoDeclarado: "application/pdf",
+        sha256: sha,
+        cabeceraHex: hdr,
+      },
+      idempotencyKey: key,
+    });
+    assert.equal(p.ok, true);
+    const path = p.signedUploadUrl.split("/comprobantes-campa/")[1].split("?")[0];
+    dbState.storageFiles.set(path, dupPdf);
+    const c = await familiaPagos.confirmarSolicitudPagoSaldoConComplemento(p.uploadAuthToken);
+    assert.equal(c.ok, true);
+  }
+
+  mockAdminGeneralSession = true;
+  const adminList = await saldosActions.obtenerSolicitudesPagoSaldoAdminGeneralAction();
+  assert.equal(adminList.ok, true);
+  assert.equal(adminList.solicitudes.length, 2);
+  assert.equal(adminList.solicitudes[0].comprobanteSha256, sha);
+  assert.equal(adminList.solicitudes[0].comprobanteDuplicadoCount, 2);
+  assert.equal(adminList.solicitudes[1].comprobanteDuplicadoCount, 2);
 });
 
 console.log(`\n✅ TODAS LAS PRUEBAS UNITARIAS DE PAGOS CON SALDO PASARON (${passed} casos)\n`);

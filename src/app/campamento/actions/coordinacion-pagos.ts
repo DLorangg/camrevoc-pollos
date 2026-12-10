@@ -418,6 +418,7 @@ export async function registrarPagoCampamento(
 
   const inscriptoId = checkInscripto.inscriptoId;
   let comprobanteUrl: string | null = null;
+  let uploadedFilePath: string | null = null;
 
   // Subir archivo al bucket comprobantes-campa si se adjuntó
   if (comprobanteFile && comprobanteFile.size > 0) {
@@ -442,6 +443,8 @@ export async function registrarPagoCampamento(
           error: "No se pudo subir el comprobante adjunto. El pago no fue registrado.",
         };
       }
+
+      uploadedFilePath = uploadData.path;
 
       const { data: publicUrlData } = supabase.storage
         .from("comprobantes-campa")
@@ -469,32 +472,56 @@ export async function registrarPagoCampamento(
   const rawRecibidoPor = formData.get("recibidoPor") as string | null;
   const recibidoPor = esEfectivo ? rawRecibidoPor?.trim() || session.coordinador : null;
 
-  // Insertar en la tabla 'pagos' con estado APROBADO y subido_por COORDINADOR
-  const baseInsert = {
-    inscripto_id: inscriptoId,
-    monto,
-    comprobante_url: comprobanteUrl,
-    observaciones: observaciones.trim() || null,
-    registrado_por: session.coordinador,
-    estado: "APROBADO" as const,
-    subido_por: "COORDINADOR" as const,
-    verificado_por: session.coordinador,
-    verificado_at: new Date().toISOString(),
-  };
-
-  let { error: insertError } = await supabase.from("pagos").insert({
-    ...baseInsert,
-    es_efectivo: esEfectivo,
-    recibido_por: recibidoPor,
-  });
-
-  if (insertError && insertError.message?.includes("es_efectivo") && !esEfectivo) {
-    const retry = await supabase.from("pagos").insert(baseInsert);
-    insertError = retry.error;
+  const montoEntero = Math.trunc(monto);
+  if (!Number.isInteger(monto) || montoEntero <= 0 || montoEntero > 5_000_000) {
+    return { ok: false, error: "El monto ingresado debe ser un número entero positivo válido." };
   }
 
-  if (insertError) {
-    console.error("[registrarPagoCampamento] Error al insertar pago en la base de datos.");
+  // Insertar mediante RPC atómica centralizada (bloquea inscripto FOR UPDATE y valida tarifa M-03)
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "campa_registrar_pago_coordinador",
+    {
+      p_inscripto_id: inscriptoId,
+      p_etapa_esperada: etapaAutorizada,
+      p_monto: montoEntero,
+      p_coordinador: session.coordinador,
+      p_es_efectivo: esEfectivo,
+      p_recibido_por: recibidoPor,
+      p_comprobante_url: comprobanteUrl,
+      p_observaciones: observaciones.trim() || null,
+    },
+  );
+
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (rpcError || !row || !row.ok) {
+    if (uploadedFilePath) {
+      const storageBucket = supabase.storage.from("comprobantes-campa") as {
+        remove?: (paths: string[]) => Promise<unknown>;
+      };
+      if (typeof storageBucket.remove === "function") {
+        await storageBucket.remove([uploadedFilePath]).catch(() => undefined);
+      }
+    }
+    if (rpcError) {
+      console.error("[registrarPagoCampamento] Error al insertar pago en la base de datos.");
+      return {
+        ok: false,
+        error: "No se pudo registrar el pago. Intentá nuevamente.",
+      };
+    }
+    if (row?.error_code === "EXCEEDS_CAMPAMENTO_DEBT") {
+      return {
+        ok: false,
+        error:
+          "El monto supera la deuda pendiente del campamento. Verificá si ya se aprobó otro pago o saldo a favor.",
+      };
+    }
+    if (row?.error_code === "INSCRIPTO_BAJA") {
+      return {
+        ok: false,
+        error: "No se pueden registrar pagos para un participante dado de baja.",
+      };
+    }
     return {
       ok: false,
       error: "No se pudo registrar el pago. Intentá nuevamente.",
@@ -502,6 +529,7 @@ export async function registrarPagoCampamento(
   }
 
   revalidatePath(`/campamento/etapa/${etapaAutorizada}`);
+  revalidatePath("/campamento/admin-general");
 
   return { ok: true };
 }
@@ -546,25 +574,37 @@ export async function actualizarPagoCampamento(
     };
   }
 
-  const updateData: Record<string, unknown> = {
-    es_efectivo: esEfectivo,
-    recibido_por: recibidoPor,
-  };
+  const actualizarObs = data.observaciones !== undefined;
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "campa_actualizar_pago_campamento",
+    {
+      p_pago_id: checkPago.pagoId,
+      p_etapa_esperada: etapaAutorizada,
+      p_es_efectivo: esEfectivo,
+      p_recibido_por: recibidoPor,
+      p_observaciones: actualizarObs ? data.observaciones?.trim() || null : null,
+      p_actualizar_observaciones: actualizarObs,
+    },
+  );
 
-  if (data.observaciones !== undefined) {
-    updateData.observaciones = data.observaciones?.trim() || null;
-  }
-
-  const { data: updatedPago, error } = await supabase
-    .from("pagos")
-    .update(updateData)
-    .eq("id", checkPago.pagoId)
-    .eq("inscripto_id", checkPago.inscriptoId)
-    .select("id")
-    .maybeSingle();
-
-  if (error || !updatedPago?.id) {
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (rpcError || !row || !row.ok) {
     console.error("[actualizarPagoCampamento] Error o registro no encontrado al actualizar pago.");
+    if (row?.error_code === "PAGO_REVERTIDO") {
+      return { ok: false, error: "No se pueden modificar pagos que ya fueron revertidos." };
+    }
+    if (row?.error_code === "PAGO_LINKED_TO_SALDO_SOLICITUD") {
+      return {
+        ok: false,
+        error: "Este pago corresponde a una solicitud de saldo a favor y no puede editarse desde coordinación.",
+      };
+    }
+    if (row?.error_code === "INSCRIPTO_BAJA") {
+      return {
+        ok: false,
+        error: "No se pueden modificar pagos históricos de un participante dado de baja.",
+      };
+    }
     return { ok: false, error: "No se pudo actualizar el pago solicitado." };
   }
 
@@ -629,7 +669,7 @@ export async function aprobarPagoCampamento(
     };
   }
 
-  // Ejecutar aprobación atómica en PostgreSQL serializada con `campa_dar_de_baja_inscripto`
+  // Ejecutar aprobación atómica en PostgreSQL serializada con bajas, solicitudes y M-03
   const { data: rpcData, error: rpcError } = await supabase.rpc("campa_aprobar_pago_campamento", {
     p_pago_id: checkPago.pagoId,
     p_etapa_esperada: etapaAutorizada,
@@ -649,10 +689,30 @@ export async function aprobarPagoCampamento(
     if (row?.error_code === "INSCRIPTO_BAJA") {
       return { ok: false, error: "No se pueden aprobar pagos de un participante dado de baja." };
     }
+    if (row?.error_code === "PAGO_REVERTIDO") {
+      return { ok: false, error: "Este pago fue revertido y no puede volver a aprobarse." };
+    }
+    if (row?.error_code === "PAGO_LINKED_TO_SALDO_SOLICITUD") {
+      return {
+        ok: false,
+        error: "Este pago pertenece a una solicitud de saldo a favor y se gestiona desde Admin General.",
+      };
+    }
+    if (row?.error_code === "ALREADY_APPROVED") {
+      return { ok: false, error: "Este pago ya fue aprobado anteriormente." };
+    }
+    if (row?.error_code === "EXCEEDS_CAMPAMENTO_DEBT") {
+      return {
+        ok: false,
+        error:
+          "El importe supera la deuda restante del campamento. Verificá si ya se aprobó otro pago o saldo a favor.",
+      };
+    }
     return { ok: false, error: "No se pudo aprobar el pago solicitado." };
   }
 
   revalidatePath(`/campamento/etapa/${etapaAutorizada}`);
+  revalidatePath("/campamento/admin-general");
   return { ok: true };
 }
 
@@ -691,21 +751,34 @@ export async function observarPagoCampamento(
 
   const motivoLimpio = typeof motivo === "string" ? motivo.trim() : "";
 
-  const { data: updatedPago, error } = await supabase
-    .from("pagos")
-    .update({
-      estado: "RECHAZADO",
-      motivo_rechazo: motivoLimpio || "Pago observado o rechazado por coordinación.",
-      verificado_por: session.coordinador,
-      verificado_at: new Date().toISOString(),
-    })
-    .eq("id", checkPago.pagoId)
-    .eq("inscripto_id", checkPago.inscriptoId)
-    .select("id")
-    .maybeSingle();
+  const { data: rpcData, error: rpcError } = await supabase.rpc(
+    "campa_observar_pago_campamento",
+    {
+      p_pago_id: checkPago.pagoId,
+      p_etapa_esperada: etapaAutorizada,
+      p_coordinador: session.coordinador,
+      p_motivo: motivoLimpio || "Pago observado o rechazado por coordinación.",
+    },
+  );
 
-  if (error || !updatedPago?.id) {
+  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  if (rpcError || !row || !row.ok) {
     console.error("[observarPagoCampamento] Error o registro no encontrado al observar pago.");
+    if (row?.error_code === "INVALID_PAGO_STATE") {
+      return { ok: false, error: "Solo pueden observarse o rechazarse pagos en estado PENDIENTE." };
+    }
+    if (row?.error_code === "PAGO_LINKED_TO_SALDO_SOLICITUD") {
+      return {
+        ok: false,
+        error: "Este pago pertenece a una solicitud de saldo a favor y se gestiona desde Admin General.",
+      };
+    }
+    if (row?.error_code === "INSCRIPTO_BAJA") {
+      return {
+        ok: false,
+        error: "No se pueden observar ni modificar pagos históricos de un participante dado de baja.",
+      };
+    }
     return { ok: false, error: "No se pudo observar o rechazar el pago solicitado." };
   }
 

@@ -416,6 +416,10 @@ export interface SolicitudPagoSaldoAdmin {
   inscriptoApellido: string;
   inscriptoDni: string;
   inscriptoEstado: EstadoInscripcion;
+  tieneDevolucion: boolean;
+  montoPagosPendientesTradicionales: number;
+  comprobanteSha256: string | null;
+  comprobanteDuplicadoCount: number;
   deudaActualCampamento: number;
   saldoDisponibleActual: number;
   saldoSuficienteAhora: boolean;

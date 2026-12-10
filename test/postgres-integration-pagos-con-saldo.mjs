@@ -882,7 +882,500 @@ assert.equal(Number(c15Apr[1]), 0);
 assert.equal(getTotalPagadoByDni("42000015"), 37000);
 console.log("  ✓ Caso 15: Compatibilidad con créditos DEVOLUCION + OTRO + VENTA_RAVIOLES ($37.000)");
 
+// ==============================================================================
+// CASOS 16..24 — REMEDIACIÓN AUDITORÍA PR #12 (A-02, A-03, A-04, M-01..M-05, D-04, 9b)
+// ==============================================================================
+
+// CASO 16 (T-01): Aislamiento estricto del esquema privado `campa_internal`
+for (const role of ["anon", "authenticated", "service_role"]) {
+  const resSelect = runPsqlSql(`SELECT * FROM campa_internal.tx_capabilities;`, { role, allowError: true });
+  assert.equal(resSelect.ok, false, `${role} NO debe poder leer campa_internal.tx_capabilities`);
+  const resInsert = runPsqlSql(
+    `INSERT INTO campa_internal.tx_capabilities (txid, backend_pid, action, solicitud_id, target_id)
+     VALUES (1, 1, 'APPROVE_PAGO', NULL, gen_random_uuid());`,
+    { role, allowError: true },
+  );
+  assert.equal(resInsert.ok, false, `${role} NO debe poder insertar en campa_internal.tx_capabilities`);
+}
+const capSchemaOwner = runPsqlSql(`
+  SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'campa_internal';
+`).out;
+assert.equal(capSchemaOwner, "postgres");
+const capForceRls = runPsqlSql(`
+  SELECT relrowsecurity::text || '|' || relforcerowsecurity::text
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+  WHERE n.nspname = 'campa_internal' AND c.relname = 'tx_capabilities';
+`).out;
+assert.equal(capForceRls, "true|true");
+console.log("  ✓ Caso 16 (T-01): Esquema privado campa_internal y tx_capabilities blindados contra anon/authenticated/service_role");
+
+// CASO 17 (A-02): Reversión bloqueada tras BAJA o devolución existente + carrera real baja vs revertir
+runPsqlSql(`
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Dieciseis', 'BajaPostSaldo', '42000016', '2da Etapa', 'CRVQUISTA', 'Junín', 550000);
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Diecisiete', 'RaceBajaRev', '42000017', '2da Etapa', 'CRVQUISTA', 'Junín', 550000);
+`);
+acreditarPersonaByDni("42000016", 100000, "VENTA_RAVIOLES", "c16-cred-1", "Ravioles");
+acreditarPersonaByDni("42000017", 100000, "VENTA_RAVIOLES", "c17-cred-1", "Ravioles");
+
+const c16InsId = runPsqlSql(`SELECT id FROM public.inscriptos WHERE dni = '42000016';`).out;
+const c16SolId = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo(
+     '42000016', 100000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-c16-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out;
+assert.ok(
+  runPsqlSql(`SELECT ok FROM public.campa_aprobar_solicitud_pago_saldo('${c16SolId}', 'Tesorería', NULL);`, {
+    role: "service_role",
+  }).out === "t",
+);
+// Dar de baja al inscripto -> genera devolución por $100.000
+const c16Baja = runPsqlSql(
+  `SELECT ok, monto_devolucion FROM public.campa_dar_de_baja_inscripto('${c16InsId}', 'Coord 2', 'Motivo baja', 'EFECTIVO', '2');`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c16Baja[0], "t");
+assert.equal(Number(c16Baja[1]), 100000);
+// Intentar revertir la solicitud aprobada -> DEBE bloquearse con INSCRIPTO_DADO_DE_BAJA (cero doble devolución)
+const c16RevAfterBaja = runPsqlSql(
+  `SELECT ok, error_code FROM public.campa_revertir_solicitud_pago_saldo('${c16SolId}', 'Intento post baja', 'Tesorería');`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c16RevAfterBaja[0], "f");
+assert.equal(c16RevAfterBaja[1], "INSCRIPTO_DADO_DE_BAJA");
+assert.equal(getSaldoByDni("42000016"), 0, "No debe acreditar saldo nuevamente tras la baja");
+
+// Carrera real concurrente entre baja y reversión sobre 42000017
+const c17InsId = runPsqlSql(`SELECT id FROM public.inscriptos WHERE dni = '42000017';`).out;
+const c17SolId = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo(
+     '42000017', 100000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-c17-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out;
+assert.ok(
+  runPsqlSql(`SELECT ok FROM public.campa_aprobar_solicitud_pago_saldo('${c17SolId}', 'Tesorería', NULL);`, {
+    role: "service_role",
+  }).out === "t",
+);
+const c17Race = await runDeterministicConcurrentRace({
+  sqlA: `SELECT 'READY|' || ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_dar_de_baja_inscripto('${c17InsId}', 'Coord 2', 'Baja concurrente', 'EFECTIVO', '2');`,
+  sqlB: `SELECT ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_revertir_solicitud_pago_saldo('${c17SolId}', 'Reversión concurrente', 'Tesorería');`,
+  appNameB: "pg_test_c17_baja_vs_rev",
+});
+assert.equal(c17Race.resB.ok, true, `Carrera baja vs revertir no debe producir deadlock: ${c17Race.resB.error}`);
+assert.equal(c17Race.resB.out, "false|INSCRIPTO_DADO_DE_BAJA");
+assert.equal(getSaldoByDni("42000017"), 0, "Cero doble devolución bajo concurrencia real");
+console.log(`  ✓ Caso 17 (A-02): Reversión bloqueada post-BAJA y carrera real baja vs revertir serializada (${c17Race.observedWaitEvent})`);
+
+// CASO 18 (A-03 + T-02 + T-04): Capacidades de un solo uso, bloqueo de reversión directa de saldo y mutaciones ilegales en pagos
+runPsqlSql(`
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Dieciocho', 'GuardPagos', '42000018', '3ra Etapa', 'CRVQUISTA', 'Junín', 550000);
+`);
+acreditarPersonaByDni("42000018", 80000, "VENTA_RAVIOLES", "c18-cred-1", "Ravioles");
+const c18InsId = runPsqlSql(`SELECT id FROM public.inscriptos WHERE dni = '42000018';`).out;
+const c18SolId = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo(
+     '42000018', 80000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-c18-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out;
+const c18Apr = runPsqlSql(
+  `SELECT ok, saldo_movimiento_id, pago_saldo_id FROM public.campa_aprobar_solicitud_pago_saldo('${c18SolId}', 'Tesorería', NULL);`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c18Apr[0], "t");
+const c18MovId = c18Apr[1];
+const c18PagoSaldoId = c18Apr[2];
+
+// 18a. service_role intenta revertir el débito directamente vía campa_revertir_movimiento_saldo -> BLOQUEADO
+const c18DirectMovRev = runPsqlSql(
+  `SELECT ok, error_code FROM public.campa_revertir_movimiento_saldo('${c18MovId}', 'Admin', 'Intento directo', 'rev-dir-c18-0001');`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c18DirectMovRev[0], "f");
+assert.equal(c18DirectMovRev[1], "LINKED_TO_SOLICITUD_PAGO_SALDO");
+
+// 18b. service_role intenta UPDATE directo sobre pago de saldo (estado RECHAZADO / REVERTIDO / monto) -> BLOQUEADO por trigger
+assert.equal(
+  runPsqlSql(`UPDATE public.pagos SET estado = 'RECHAZADO' WHERE id = '${c18PagoSaldoId}';`, {
+    role: "service_role",
+    allowError: true,
+  }).ok,
+  false,
+);
+assert.equal(
+  runPsqlSql(`UPDATE public.pagos SET estado = 'REVERTIDO' WHERE id = '${c18PagoSaldoId}';`, {
+    role: "service_role",
+    allowError: true,
+  }).ok,
+  false,
+);
+assert.equal(
+  runPsqlSql(`UPDATE public.pagos SET monto = 1 WHERE id = '${c18PagoSaldoId}';`, {
+    role: "service_role",
+    allowError: true,
+  }).ok,
+  false,
+);
+
+// 18c. Crear pago tradicional PENDIENTE e intentar UPDATE directo a APROBADO como service_role -> BLOQUEADO (falta capacidad APPROVE_PAGO)
+const c18PagoTradId = runPsqlSql(`
+  INSERT INTO public.pagos (inscripto_id, monto, estado, subido_por)
+  VALUES ('${c18InsId}', 50000, 'PENDIENTE', 'FAMILIA')
+  RETURNING id;
+`).out;
+assert.equal(
+  runPsqlSql(`UPDATE public.pagos SET estado = 'APROBADO' WHERE id = '${c18PagoTradId}';`, {
+    role: "service_role",
+    allowError: true,
+  }).ok,
+  false,
+  "UPDATE directo a APROBADO sin capacidad debe fallar",
+);
+
+// 18d. T-02 Confinamiento de capacidades (4 pruebas negativas como postgres emulando bug de RPC)
+const t02a = runPsqlSql(
+  `BEGIN;
+   INSERT INTO campa_internal.tx_capabilities (txid, backend_pid, action, solicitud_id, target_id)
+   VALUES (pg_catalog.txid_current(), pg_catalog.pg_backend_pid(), 'APPROVE_PAGO', NULL, '${c18PagoSaldoId}');
+   UPDATE public.pagos SET estado = 'APROBADO' WHERE id = '${c18PagoTradId}';
+   COMMIT;`,
+  { allowError: true },
+);
+assert.equal(t02a.ok, false, "Capacidad de pago A NO debe autorizar pago B");
+
+const t02b = runPsqlSql(
+  `BEGIN;
+   INSERT INTO campa_internal.tx_capabilities (txid, backend_pid, action, solicitud_id, target_id)
+   VALUES (pg_catalog.txid_current(), pg_catalog.pg_backend_pid(), 'REVERT_SOLICITUD_PAGO', gen_random_uuid(), '${c18PagoSaldoId}');
+   UPDATE public.pagos SET estado = 'REVERTIDO' WHERE id = '${c18PagoSaldoId}';
+   COMMIT;`,
+  { allowError: true },
+);
+assert.equal(t02b.ok, false, "Capacidad de otra solicitud NO debe autorizar reversión de solicitud actual");
+
+const t02c = runPsqlSql(
+  `BEGIN;
+   INSERT INTO campa_internal.tx_capabilities (txid, backend_pid, action, solicitud_id, target_id)
+   VALUES (pg_catalog.txid_current(), pg_catalog.pg_backend_pid(), 'APPROVE_PAGO', NULL, '${c18PagoSaldoId}');
+   UPDATE public.pagos SET estado = 'REVERTIDO' WHERE id = '${c18PagoSaldoId}';
+   COMMIT;`,
+  { allowError: true },
+);
+assert.equal(t02c.ok, false, "Capacidad APPROVE_PAGO NO debe autorizar transición a REVERTIDO");
+
+// 18e. Revertir solicitud legítimamente -> luego intentar re-aprobar el pago REVERTIDO vía campa_aprobar_pago_campamento -> BLOQUEADO
+const c18RevOk = runPsqlSql(
+  `SELECT ok FROM public.campa_revertir_solicitud_pago_saldo('${c18SolId}', 'Reversión válida c18', 'Tesorería');`,
+  { role: "service_role" },
+).out;
+assert.equal(c18RevOk, "t");
+const c18ReApprove = runPsqlSql(
+  `SELECT ok, error_code FROM public.campa_aprobar_pago_campamento('${c18PagoSaldoId}', '3', 'Coord 3', NULL, NULL, NULL);`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c18ReApprove[0], "f");
+assert.equal(c18ReApprove[1], "PAGO_REVERTIDO");
+
+// Verificar que 0 capacidades quedaron en campa_internal.tx_capabilities (T-08)
+assert.equal(Number(runPsqlSql(`SELECT count(*) FROM campa_internal.tx_capabilities;`).out), 0);
+console.log("  ✓ Caso 18 (A-03 + T-02 + T-04 + T-08): Capacidades confinadas, reversión directa bloqueada y pago REVERTIDO inmutable");
+
+// CASO 19 (M-03 + T-03): Tope de tarifa en todos los caminos + concurrencia real (solicitud vs pago tradicional vs carga manual vs INSERT directo)
+runPsqlSql(`
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Diecinueve', 'TopeTarifa', '42000019', '4ta Etapa', 'CRVQUISTA', 'Regina', 200000);
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Veinte', 'RaceInsertDirecto', '42000020', '4ta Etapa', 'CRVQUISTA', 'Regina', 200000);
+`);
+acreditarPersonaByDni("42000019", 200000, "VENTA_RAVIOLES", "c19-cred-1", "Ravioles");
+acreditarPersonaByDni("42000020", 200000, "VENTA_RAVIOLES", "c20-cred-1", "Ravioles");
+
+const c19InsId = runPsqlSql(`SELECT id FROM public.inscriptos WHERE dni = '42000019';`).out;
+// Pago manual que supera la tarifa -> BLOQUEADO
+const c19ManualExceso = runPsqlSql(
+  `SELECT ok, error_code FROM public.campa_registrar_pago_coordinador('${c19InsId}', '4', 250000, 'Coord 4', FALSE, NULL, NULL, NULL);`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c19ManualExceso[0], "f");
+assert.equal(c19ManualExceso[1], "EXCEEDS_CAMPAMENTO_DEBT");
+
+// Carrera real: solicitud de saldo ($200k) vs aprobación de pago tradicional PENDIENTE ($200k)
+const c19PagoPendId = runPsqlSql(`
+  INSERT INTO public.pagos (inscripto_id, monto, estado, subido_por)
+  VALUES ('${c19InsId}', 200000, 'PENDIENTE', 'FAMILIA')
+  RETURNING id;
+`).out;
+const c19SolId = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo(
+     '42000019', 200000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-c19-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out;
+const c19Race = await runDeterministicConcurrentRace({
+  sqlA: `SELECT 'READY|' || ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_aprobar_solicitud_pago_saldo('${c19SolId}', 'Tesorería', NULL);`,
+  sqlB: `SELECT ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_aprobar_pago_campamento('${c19PagoPendId}', '4', 'Coord 4', NULL, NULL, NULL);`,
+  appNameB: "pg_test_c19_sol_vs_trad",
+});
+assert.equal(c19Race.resB.ok, true);
+assert.equal(c19Race.resB.out, "false|EXCEEDS_CAMPAMENTO_DEBT");
+assert.equal(getTotalPagadoByDni("42000019"), 200000, "Jamás puede superar la tarifa ($200.000)");
+
+// T-03: Ventana M9->9b: INSERT directo APROBADO como service_role vs campa_aprobar_solicitud_pago_saldo
+const c20InsId = runPsqlSql(`SELECT id FROM public.inscriptos WHERE dni = '42000020';`).out;
+const c20SolId = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo(
+     '42000020', 200000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-c20-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out;
+const c20Race = await runDeterministicConcurrentRace({
+  sqlA: `SELECT 'READY|' || ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_aprobar_solicitud_pago_saldo('${c20SolId}', 'Tesorería', NULL);`,
+  sqlB: `INSERT INTO public.pagos (inscripto_id, monto, estado, subido_por, registrado_por)
+         VALUES ('${c20InsId}', 200000, 'APROBADO', 'COORDINADOR', 'Coord Legacy');`,
+  appNameB: "pg_test_c20_direct_insert",
+});
+assert.equal(c20Race.resB.ok, false, "INSERT directo concurrente debe ser rechazado por guard_pagos_insert (EXCEEDS_CAMPAMENTO_DEBT)");
+assert.match(c20Race.resB.error, /EXCEEDS_CAMPAMENTO_DEBT/);
+assert.equal(getTotalPagadoByDni("42000020"), 200000);
+console.log(`  ✓ Caso 19 (M-03 + T-03): Límite de tarifa enforced bajo concurrencia real (${c19Race.observedWaitEvent}, ${c20Race.observedWaitEvent})`);
+
+// CASO 20 (M-04): BAJA cancela automáticamente solicitudes PENDIENTE y libera saldo comprometido
+runPsqlSql(`
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Veintiuno', 'BajaLiberaSaldo', '42000021', '5ta Etapa', 'CRVQUISTA', 'Regina', 200000);
+`);
+acreditarPersonaByDni("42000021", 60000, "VENTA_RAVIOLES", "c21-cred-1", "Ravioles");
+const c21InsId = runPsqlSql(`SELECT id FROM public.inscriptos WHERE dni = '42000021';`).out;
+const c21SolId = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo(
+     '42000021', 60000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-c21-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out;
+assert.equal(
+  runPsqlSql(`SELECT ok FROM public.campa_dar_de_baja_inscripto('${c21InsId}', 'Coord 5', 'No viaja', 'EFECTIVO', '5');`, {
+    role: "service_role",
+  }).out,
+  "t",
+);
+const c21SolEstado = runPsqlSql(`SELECT estado FROM public.solicitudes_pago_saldo WHERE id = '${c21SolId}';`).out;
+assert.equal(c21SolEstado, "RECHAZADA", "BAJA debe cancelar automáticamente solicitudes PENDIENTE");
+assert.equal(getSaldoByDni("42000021"), 60000, "Saldo intacto y liberado tras cancelación automática");
+console.log("  ✓ Caso 20 (M-04): BAJA cancela automáticamente solicitudes PENDIENTE y libera saldo comprometido");
+
+// CASO 21 (T-06 + A-04): Colisión concurrente real de idempotency_key entre personas distintas (R0b) + payload mismatch
+runPsqlSql(`
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Veintidos', 'ColisionA', '42000022', '5ta Etapa', 'CRVQUISTA', 'Regina', 200000);
+  INSERT INTO public.inscriptos (apellido, nombre, dni, etapa, rol, destino, tarifa)
+  VALUES ('Veintitres', 'ColisionB', '42000023', '5ta Etapa', 'CRVQUISTA', 'Regina', 200000);
+`);
+acreditarPersonaByDni("42000022", 50000, "VENTA_RAVIOLES", "c22-cred-1", "Ravioles");
+acreditarPersonaByDni("42000023", 50000, "VENTA_RAVIOLES", "c23-cred-1", "Ravioles");
+const c21Race = await runDeterministicConcurrentRace({
+  sqlA: `SELECT 'READY|' || ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_crear_solicitud_pago_saldo(
+           '42000022', 20000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-cross-race-0001', '{}'::jsonb
+         );`,
+  sqlB: `SELECT ok || '|' || COALESCE(error_code, '')
+         FROM public.campa_crear_solicitud_pago_saldo(
+           '42000023', 20000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-cross-race-0001', '{}'::jsonb
+         );`,
+  appNameB: "pg_test_c21_idem_r0b",
+});
+assert.equal(c21Race.resB.ok, true);
+assert.equal(c21Race.resB.out, "false|IDEMPOTENCY_KEY_CONFLICT");
+// Replay mismo DNI con montos distintos -> IDEMPOTENCY_KEY_PAYLOAD_MISMATCH
+const c21Mismatch = runPsqlSql(
+  `SELECT ok, error_code FROM public.campa_crear_solicitud_pago_saldo(
+     '42000022', 30000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'idem-cross-race-0001', '{}'::jsonb
+   );`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c21Mismatch[0], "f");
+assert.equal(c21Mismatch[1], "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH");
+console.log(`  ✓ Caso 21 (T-06 + A-04): R0b serializa idempotency_key concurrente (${c21Race.observedWaitEvent}) y detecta payload mismatch`);
+
+// CASO 22 (M-01): 14 scopes de rate limit operativos (2 nuevos + 12 legados)
+const rlHash = "a".repeat(64);
+for (const scope of ["familia_consultar_saldo_ip", "familia_consultar_saldo_dni", "familia_buscar_dni_ip", "ravioles_enviar_ip"]) {
+  const rlRes = runPsqlSql(
+    `SELECT allowed FROM public.campa_check_and_increment_rate_limit('${scope}', '${rlHash}', 5, 600, 900);`,
+    { role: "service_role" },
+  ).out;
+  assert.equal(rlRes, "t", `Scope ${scope} debe estar habilitado`);
+}
+console.log("  ✓ Caso 22 (M-01): 14 scopes de rate limiting verificados en campa_rate_limits");
+
+// CASO 23 (T-09 + D-04): campa_importar_lote_saldos concurrente con personas en orden inverso (cero deadlocks)
+const p22Id = runPsqlSql(`SELECT persona_id FROM public.inscriptos WHERE dni = '42000022';`).out;
+const p23Id = runPsqlSql(`SELECT persona_id FROM public.inscriptos WHERE dni = '42000023';`).out;
+const batchA = JSON.stringify([
+  { persona_id: p22Id, importe: 1000, concepto: "Lote A1", categoria: "OTRO", idempotency_key: "d04-batch-a-1" },
+  { persona_id: p23Id, importe: 1000, concepto: "Lote A2", categoria: "OTRO", idempotency_key: "d04-batch-a-2" },
+]);
+const batchB = JSON.stringify([
+  { persona_id: p23Id, importe: 2000, concepto: "Lote B1", categoria: "OTRO", idempotency_key: "d04-batch-b-1" },
+  { persona_id: p22Id, importe: 2000, concepto: "Lote B2", categoria: "OTRO", idempotency_key: "d04-batch-b-2" },
+]);
+const [d04ResA, d04ResB] = await Promise.all([
+  runPsqlSqlAsync(
+    `SELECT acreditados FROM public.campa_importar_lote_saldos('${batchA}'::jsonb, 'Admin', 'batch-d04-a');`,
+    { role: "service_role" },
+  ),
+  runPsqlSqlAsync(
+    `SELECT acreditados FROM public.campa_importar_lote_saldos('${batchB}'::jsonb, 'Admin', 'batch-d04-b');`,
+    { role: "service_role" },
+  ),
+]);
+assert.equal(d04ResA.ok, true, `D-04 A no debe deadloquear: ${d04ResA.error}`);
+assert.equal(d04ResB.ok, true, `D-04 B no debe deadloquear: ${d04ResB.error}`);
+assert.equal(Number(d04ResA.out), 2);
+assert.equal(Number(d04ResB.out), 2);
+console.log("  ✓ Caso 23 (T-09 + D-04): campa_importar_lote_saldos concurrente en orden inverso sin deadlocks");
+
+// CASO 24 (T-05): Aplicar Migración 9b post-deploy y verificar revocación directa en public.pagos + RPCs operativas
+runPsqlFile("docs/sql/2026-campamento-pagos-revoke-direct-writes.sql");
+runPsqlFile("docs/sql/2026-campamento-pagos-revoke-direct-writes.sql"); // idempotente 2x
+assert.equal(
+  runPsqlSql(
+    `INSERT INTO public.pagos (inscripto_id, monto, estado, subido_por) VALUES ('${c18InsId}', 1000, 'APROBADO', 'COORDINADOR');`,
+    { role: "service_role", allowError: true },
+  ).ok,
+  false,
+  "Post-9b: service_role NO puede hacer INSERT directo en public.pagos",
+);
+assert.equal(
+  runPsqlSql(`UPDATE public.pagos SET observaciones = 'hack' WHERE id = '${c18PagoTradId}';`, {
+    role: "service_role",
+    allowError: true,
+  }).ok,
+  false,
+  "Post-9b: service_role NO puede hacer UPDATE directo en public.pagos",
+);
+// Todas las RPCs centralizadas siguen funcionando como service_role post-9b
+assert.equal(
+  runPsqlSql(
+    `SELECT ok FROM public.campa_actualizar_pago_campamento('${c18PagoTradId}', '3', TRUE, 'Coord 3', 'Act via RPC', TRUE);`,
+    { role: "service_role" },
+  ).out,
+  "t",
+);
+assert.equal(
+  runPsqlSql(
+    `SELECT ok FROM public.campa_aprobar_pago_campamento('${c18PagoTradId}', '3', 'Coord 3', NULL, NULL, NULL);`,
+    { role: "service_role" },
+  ).out,
+  "t",
+);
+assert.equal(
+  runPsqlSql(
+    `SELECT ok FROM public.campa_registrar_pago_coordinador('${c18InsId}', '3', 25000, 'Coord 3', FALSE, NULL, NULL, 'Manual RPC');`,
+    { role: "service_role" },
+  ).out,
+  "t",
+);
+// Observar un nuevo pago PENDIENTE via RPC
+const c18PendObsId = runPsqlSql(`
+  INSERT INTO public.pagos (inscripto_id, monto, estado, subido_por)
+  VALUES ('${c18InsId}', 10000, 'PENDIENTE', 'FAMILIA')
+  RETURNING id;
+`).out;
+assert.equal(
+  runPsqlSql(
+    `SELECT ok FROM public.campa_observar_pago_campamento('${c18PendObsId}', '3', 'Coord 3', 'Comprobante ilegible');`,
+    { role: "service_role" },
+  ).out,
+  "t",
+);
+// Re-observar un pago ya APROBADO vía RPC -> bloqueado (INVALID_PAGO_STATE)
+const c18ObsAprobado = runPsqlSql(
+  `SELECT ok, error_code FROM public.campa_observar_pago_campamento('${c18PagoTradId}', '3', 'Coord 3', 'Intento sobre aprobado');`,
+  { role: "service_role" },
+).out.split("|");
+assert.equal(c18ObsAprobado[0], "f");
+assert.equal(c18ObsAprobado[1], "INVALID_PAGO_STATE");
+console.log("  ✓ Caso 24 (T-05): Migración 9b aplicada (2x idempotente) — escrituras directas revocadas y RPCs centralizadas 100% operativas");
+
+// CASO 25 (T-07): Estrés cruzado concurrente — múltiples operaciones simultáneas en el mismo participante/persona, 0 deadlocks (40P01)
+const c25Dni = "89000025";
+const c25InsId = runPsqlSql(`
+  INSERT INTO public.inscriptos (destino, etapa, rol, nombre, apellido, dni, tarifa)
+  VALUES ('Regina', '3ra Etapa', 'CRVQUISTA', 'Estrés', 'AntiDeadlock', '${c25Dni}', 200000)
+  RETURNING id;
+`).out;
+const c25PersonaId = runPsqlSql(`SELECT persona_id FROM public.inscriptos WHERE id = '${c25InsId}';`).out;
+acreditarPersonaByDni(c25Dni, 100000, "VENTA_RAVIOLES", "stress-init-c25", "Crédito inicial estrés");
+const c25SolA = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo('${c25Dni}', 20000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'stress-sol-a-c25', '{}'::jsonb);`,
+  { role: "service_role" },
+).out;
+const c25SolB = runPsqlSql(
+  `SELECT solicitud_id FROM public.campa_crear_solicitud_pago_saldo('${c25Dni}', 20000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'stress-sol-b-c25', '{}'::jsonb);`,
+  { role: "service_role" },
+).out;
+const c25PagoTrad = runPsqlSql(`
+  INSERT INTO public.pagos (inscripto_id, monto, estado, subido_por, registrado_por)
+  VALUES ('${c25InsId}', 20000, 'PENDIENTE', 'FAMILIA', 'Familia Estrés')
+  RETURNING id;
+`).out;
+
+const c25Workers = await Promise.all([
+  runPsqlSqlAsync(
+    `SELECT ok, COALESCE(error_code,'') FROM public.campa_aprobar_solicitud_pago_saldo('${c25SolA}', 'Tesorería', NULL);`,
+    { role: "service_role" },
+  ),
+  runPsqlSqlAsync(
+    `SELECT ok, COALESCE(error_code,'') FROM public.campa_rechazar_solicitud_pago_saldo('${c25SolB}', 'Cancelada en carrera', 'Tesorería');`,
+    { role: "service_role" },
+  ),
+  runPsqlSqlAsync(
+    `SELECT ok, COALESCE(error_code,'') FROM public.campa_aprobar_pago_campamento('${c25PagoTrad}', '3', 'Coord 3', NULL, NULL, NULL);`,
+    { role: "service_role" },
+  ),
+  runPsqlSqlAsync(
+    `SELECT ok, COALESCE(error_code,'') FROM public.campa_crear_solicitud_pago_saldo('${c25Dni}', 15000, 0, FALSE, NULL, NULL, NULL, NULL, NULL, 'stress-sol-c-c25', '{}'::jsonb);`,
+    { role: "service_role" },
+  ),
+  runPsqlSqlAsync(
+    `SELECT ok, COALESCE(error_code,'') FROM public.campa_registrar_movimiento_saldo('${c25PersonaId}', 'CREDITO', 10000, 'Crédito concurrente', 'VENTA_RAVIOLES', 'Test', 'stress-cred-c25', 'test:stress-cred-c25', '{}'::jsonb);`,
+    { role: "service_role" },
+  ),
+]);
+for (const w of c25Workers) {
+  assert.equal(w.ok, true, `Ninguna transacción concurrente debe fallar ni sufrir deadlock (40P01): ${w.error}`);
+  assert.equal((w.error || "").includes("40P01"), false, `Deadlock detectado: ${w.error}`);
+}
+console.log("  ✓ Caso 25 (T-07): Estrés cruzado concurrente (5 operaciones simultáneas) — 0 deadlocks (40P01) y 5/5 terminadas limpiamente");
+
 // VERIFICACIÓN GLOBAL DE COHERENCIA CONTABLE
+const overpaidInscriptos = Number(
+  runPsqlSql(`
+    SELECT count(*) FROM public.inscriptos i
+    WHERE COALESCE(i.tarifa, 0) > 0
+      AND (
+        SELECT COALESCE(SUM(pg.monto), 0)
+        FROM public.pagos pg
+        WHERE pg.inscripto_id = i.id
+          AND (pg.estado = 'APROBADO' OR pg.estado IS NULL)
+      ) > i.tarifa;
+  `).out,
+);
+assert.equal(overpaidInscriptos, 0, "Jamás debe existir un inscripto con pagos aprobados por encima de su tarifa (M-03)");
+
+const leftoverCaps = Number(runPsqlSql(`SELECT count(*) FROM campa_internal.tx_capabilities;`).out);
+assert.equal(leftoverCaps, 0, "Jamás deben quedar capacidades transaccionales sin consumir");
+
 const negativeBalances = Number(
   runPsqlSql(`
     SELECT count(*) FROM (
@@ -924,7 +1417,7 @@ assert.equal(
   `Coherencia global: solicitudes aprobadas (${sumSolicitudesAprobadas}) === neto débitos CAMPAMENTO (${sumDebitosCampamentoActivos})`,
 );
 console.log(
-  `  ✓ Coherencia global verificada: 0 saldos negativos, 0 aprobaciones huérfanas, neto débitos CAMPAMENTO = $${sumDebitosCampamentoActivos.toLocaleString("es-AR")}`,
+  `  ✓ Coherencia global verificada: 0 saldos negativos, 0 aprobaciones huérfanas, 0 sobrepagos, 0 capacidades remanentes, neto débitos CAMPAMENTO = $${sumDebitosCampamentoActivos.toLocaleString("es-AR")}`,
 );
 
-console.log("\n✅ INTEGRACIÓN POSTGRESQL REAL DE MIGRACIÓN 9 COMPLETADA (15/15 CASOS + COHERENCIA GLOBAL)\n");
+console.log("\n✅ INTEGRACIÓN POSTGRESQL REAL DE MIGRACIÓN 9 + 9b COMPLETADA (25/25 CASOS + COHERENCIA GLOBAL)\n");

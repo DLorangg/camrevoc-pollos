@@ -254,6 +254,11 @@ export default function GestionPagosModal({
                           {esRechazado && (
                             <span className="text-rose-600 font-medium">✕ No computa en el saldo</span>
                           )}
+                          {esRevertido && (
+                            <span className="text-slate-500 font-medium">
+                              ✕ Revertido · No computa en el saldo
+                            </span>
+                          )}
                         </span>
 
                         <span className="flex items-center gap-1 text-slate-500">
@@ -264,7 +269,7 @@ export default function GestionPagosModal({
                         </span>
                       </div>
 
-                      {/* Motivo de rechazo si aplica */}
+                      {/* Motivo de rechazo o reversión si aplica */}
                       {esRechazado && (
                         <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-2 text-[11px] text-rose-900 space-y-0.5">
                           <p className="font-semibold text-rose-800">
@@ -276,6 +281,27 @@ export default function GestionPagosModal({
                           {pago.verificado_at && (
                             <p className="text-[10px] text-rose-600">
                               Rechazado el:{" "}
+                              {new Date(pago.verificado_at).toLocaleDateString("es-AR", {
+                                day: "2-digit",
+                                month: "short",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
+                              {pago.verificado_por ? ` por ${pago.verificado_por}` : ""}
+                            </p>
+                          )}
+                        </div>
+                      )}
+
+                      {esRevertido && pago.motivo_rechazo && (
+                        <div className="rounded-lg border border-slate-200 bg-slate-100 p-2 text-[11px] text-slate-700 space-y-0.5">
+                          <p className="font-semibold text-slate-800">
+                            Motivo de reversión:{" "}
+                            <span className="font-normal italic">&ldquo;{pago.motivo_rechazo}&rdquo;</span>
+                          </p>
+                          {pago.verificado_at && (
+                            <p className="text-[10px] text-slate-500">
+                              Revertido el:{" "}
                               {new Date(pago.verificado_at).toLocaleDateString("es-AR", {
                                 day: "2-digit",
                                 month: "short",

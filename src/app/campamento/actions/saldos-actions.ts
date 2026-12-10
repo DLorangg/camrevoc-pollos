@@ -474,15 +474,37 @@ export async function revertirMovimientoSaldoAction(input: {
   const supabase = createCampamentoClient();
 
   // Impedir reversión aislada de un débito vinculado a una solicitud de pago con saldo APROBADA
-  // (debe revertirse desde Solicitudes de Saldo para revertir también el pago en `public.pagos`)
+  // (fail-closed si la lectura previa falla; además reforzado en PostgreSQL con capacidades)
   const movQuery = supabase
     .from("saldos_movimientos")
     .select("id, referencia_origen")
     .eq("id", movimientoId);
   const movRes =
     typeof (movQuery as { maybeSingle?: unknown }).maybeSingle === "function"
-      ? await (movQuery as unknown as { maybeSingle: () => Promise<{ data: { id?: string; referencia_origen?: string | null } | null }> }).maybeSingle()
-      : await movQuery;
+      ? await (
+          movQuery as unknown as {
+            maybeSingle: () => Promise<{
+              data: { id?: string; referencia_origen?: string | null } | null;
+              error?: SupabaseErrorLike | null;
+            }>;
+          }
+        ).maybeSingle()
+      : await (movQuery as unknown as Promise<{
+          data:
+            | { id?: string; referencia_origen?: string | null }
+            | Array<{ id?: string; referencia_origen?: string | null }>
+            | null;
+          error?: SupabaseErrorLike | null;
+        }>);
+
+  if (movRes?.error) {
+    console.error("[revertirMovimientoSaldoAction] Error al verificar origen del movimiento.");
+    return {
+      ok: false,
+      error: "No se pudo verificar el origen del movimiento. Intentá nuevamente.",
+    };
+  }
+
   const movRow = Array.isArray(movRes?.data) ? movRes.data[0] : movRes?.data;
 
   if (
@@ -513,6 +535,13 @@ export async function revertirMovimientoSaldoAction(input: {
 
   const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
   if (!row || !row.ok) {
+    if (row?.error_code === "LINKED_TO_SOLICITUD_PAGO_SALDO") {
+      return {
+        ok: false,
+        error:
+          "Este débito corresponde a una solicitud de pago de campamento aprobada. Revertilo desde la pestaña «Solicitudes Saldo» para anular también el pago asociado.",
+      };
+    }
     if (row?.error_code === "ALREADY_REVERSED") {
       return { ok: false, error: "Este movimiento ya fue revertido anteriormente." };
     }
@@ -624,6 +653,7 @@ interface SolicitudPagoSaldoRow {
   es_efectivo: boolean;
   recibido_por: string | null;
   comprobante_url: string | null;
+  comprobante_sha256: string | null;
   contacto_telefono: string | null;
   observaciones: string | null;
   estado: EstadoSolicitudPagoSaldo;
@@ -660,9 +690,10 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
       supabase
         .from("solicitudes_pago_saldo")
         .select(
-          "id, created_at, updated_at, inscripto_id, persona_id, destino, etapa, tarifa_snapshot, deuda_snapshot, monto_saldo, monto_complemento, es_efectivo, recibido_por, comprobante_url, contacto_telefono, observaciones, estado, saldo_movimiento_id, pago_saldo_id, pago_complemento_id, reversion_movimiento_id, resuelto_por, resuelto_at, motivo_rechazo, revertido_por, revertido_at, motivo_reversion",
+          "id, created_at, updated_at, inscripto_id, persona_id, destino, etapa, tarifa_snapshot, deuda_snapshot, monto_saldo, monto_complemento, es_efectivo, recibido_por, comprobante_url, comprobante_sha256, contacto_telefono, observaciones, estado, saldo_movimiento_id, pago_saldo_id, pago_complemento_id, reversion_movimiento_id, resuelto_por, resuelto_at, motivo_rechazo, revertido_por, revertido_at, motivo_reversion",
         )
         .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
         .range(from, to),
     );
 
@@ -689,7 +720,7 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
       return { ok: true, solicitudes: [] };
     }
 
-    const [inscriptosRes, pagosRes, movsRes] = await Promise.all([
+    const [inscriptosRes, pagosRes, movsRes, devolucionesRes] = await Promise.all([
       fetchAllRowsPaginated<{
         id: string;
         nombre: string;
@@ -726,6 +757,13 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
           .order("id", { ascending: true })
           .range(from, to),
       ),
+      fetchAllRowsPaginated<{ inscripto_id: string }>((from, to) =>
+        supabase
+          .from("devoluciones")
+          .select("inscripto_id")
+          .order("id", { ascending: true })
+          .range(from, to),
+      ),
     ]);
 
     if (!inscriptosRes.ok || !pagosRes.ok || !movsRes.ok) {
@@ -745,14 +783,24 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
       };
     }
 
+    const inscriptosConDevolucion = new Set<string>(
+      devolucionesRes.ok ? devolucionesRes.data.map((d) => d.inscripto_id) : [],
+    );
+
     const inscriptoById = new Map(inscriptosRes.data.map((i) => [i.id, i]));
 
     const aprobadoPorInscripto = new Map<string, number>();
+    const pendienteTradicionalPorInscripto = new Map<string, number>();
     for (const pg of pagosRes.data) {
       if (pg.estado === "APROBADO" || !pg.estado) {
         aprobadoPorInscripto.set(
           pg.inscripto_id,
           (aprobadoPorInscripto.get(pg.inscripto_id) || 0) + (Number(pg.monto) || 0),
+        );
+      } else if (pg.estado === "PENDIENTE") {
+        pendienteTradicionalPorInscripto.set(
+          pg.inscripto_id,
+          (pendienteTradicionalPorInscripto.get(pg.inscripto_id) || 0) + (Number(pg.monto) || 0),
         );
       }
     }
@@ -764,6 +812,15 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
       saldoPorPersona.set(m.persona_id, m.tipo === "CREDITO" ? prev + imp : prev - imp);
     }
 
+    // M-05: contar reutilización de `comprobante_sha256` entre solicitudes activas (PENDIENTE / APROBADA)
+    const shaActivosCount = new Map<string, number>();
+    for (const s of solicitudesRaw) {
+      const sha = typeof s.comprobante_sha256 === "string" ? s.comprobante_sha256.trim().toLowerCase() : "";
+      if (sha && (s.estado === "PENDIENTE" || s.estado === "APROBADA")) {
+        shaActivosCount.set(sha, (shaActivosCount.get(sha) || 0) + 1);
+      }
+    }
+
     const solicitudes: SolicitudPagoSaldoAdmin[] = solicitudesRaw.map((s) => {
       const ins = inscriptoById.get(s.inscripto_id);
       const tarifaActual = Number(ins?.tarifa ?? s.tarifa_snapshot) || 0;
@@ -771,6 +828,11 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
       const deudaActualCampamento = Math.max(0, tarifaActual - abonadoActual);
       const saldoDisponibleActual = saldoPorPersona.get(s.persona_id) || 0;
       const montoSaldo = Number(s.monto_saldo) || 0;
+      const shaNorm =
+        typeof s.comprobante_sha256 === "string" && s.comprobante_sha256.trim().length > 0
+          ? s.comprobante_sha256.trim().toLowerCase()
+          : null;
+      const shaCount = shaNorm ? shaActivosCount.get(shaNorm) || 0 : 0;
 
       return {
         id: s.id,
@@ -804,6 +866,10 @@ export async function obtenerSolicitudesPagoSaldoAdminGeneralAction(): Promise<S
         inscriptoApellido: ins?.apellido || "",
         inscriptoDni: ins?.dni || "",
         inscriptoEstado: ins?.estado_inscripcion === "BAJA" ? "BAJA" : "ACTIVO",
+        tieneDevolucion: inscriptosConDevolucion.has(s.inscripto_id),
+        montoPagosPendientesTradicionales: pendienteTradicionalPorInscripto.get(s.inscripto_id) || 0,
+        comprobanteSha256: shaNorm,
+        comprobanteDuplicadoCount: shaCount > 1 ? shaCount : 0,
         deudaActualCampamento,
         saldoDisponibleActual,
         saldoSuficienteAhora: saldoDisponibleActual >= montoSaldo,
@@ -1034,6 +1100,27 @@ export async function revertirSolicitudPagoSaldoAction(input: {
   if (!row || row.ok !== true) {
     if (row?.error_code === "ALREADY_REVERSED") {
       return { ok: false, error: "Esta solicitud ya fue revertida anteriormente." };
+    }
+    if (row?.error_code === "INSCRIPTO_DADO_DE_BAJA") {
+      return {
+        ok: false,
+        error:
+          "No se puede revertir esta solicitud porque el participante ya fue dado de baja (la compensación corresponde al circuito de devoluciones).",
+      };
+    }
+    if (row?.error_code === "DEVOLUCION_EXISTENTE") {
+      return {
+        ok: false,
+        error:
+          "No se puede revertir esta solicitud porque ya existe una devolución registrada para este participante (se bloquea para evitar doble devolución).",
+      };
+    }
+    if (row?.error_code === "PAGOS_STATE_INCONSISTENT") {
+      return {
+        ok: false,
+        error:
+          "Los pagos vinculados a esta solicitud no se encuentran en estado APROBADO y no pueden revertirse automáticamente.",
+      };
     }
     if (row?.error_code === "INVALID_STATE") {
       return { ok: false, error: "Solo pueden revertirse solicitudes en estado APROBADA." };

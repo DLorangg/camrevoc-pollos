@@ -311,6 +311,64 @@ function createMockSupabaseClient() {
         if (params.p_observaciones) pago.observaciones = params.p_observaciones;
         return { data: [{ ok: true, error_code: null }], error: null };
       }
+      if (name === "campa_registrar_pago_coordinador") {
+        if (mockDb.simulateDbErrorMessage) {
+          return { data: null, error: { message: mockDb.simulateDbErrorMessage } };
+        }
+        const ins = (mockDb.inscriptos || []).find((i) => i.id === params.p_inscripto_id);
+        if (!ins) return { data: [{ ok: false, error_code: "INSCRIPTO_NOT_FOUND", pago_id: null }], error: null };
+        if (ins.estado_inscripcion === "BAJA") {
+          return { data: [{ ok: false, error_code: "INSCRIPTO_BAJA", pago_id: null }], error: null };
+        }
+        const pagoId = `mock-pago-${Date.now()}`;
+        mockDb.pagos.push({
+          id: pagoId,
+          inscripto_id: params.p_inscripto_id,
+          monto: params.p_monto,
+          comprobante_url: params.p_comprobante_url,
+          observaciones: params.p_observaciones,
+          registrado_por: params.p_coordinador,
+          estado: "APROBADO",
+          subido_por: "COORDINADOR",
+          verificado_por: params.p_coordinador,
+          verificado_at: new Date().toISOString(),
+          es_efectivo: Boolean(params.p_es_efectivo),
+          recibido_por: params.p_recibido_por ?? null,
+        });
+        return { data: [{ ok: true, error_code: null, pago_id: pagoId }], error: null };
+      }
+      if (name === "campa_actualizar_pago_campamento") {
+        if (mockDb.simulateDbErrorMessage) {
+          return { data: null, error: { message: mockDb.simulateDbErrorMessage } };
+        }
+        if (mockDb.simulateConcurrentDeleteOnUpdate) {
+          return { data: [{ ok: false, error_code: "PAGO_NOT_FOUND" }], error: null };
+        }
+        const pago = (mockDb.pagos || []).find((p) => p.id === params.p_pago_id);
+        if (!pago) return { data: [{ ok: false, error_code: "PAGO_NOT_FOUND" }], error: null };
+        pago.es_efectivo = Boolean(params.p_es_efectivo);
+        pago.recibido_por = params.p_recibido_por ?? null;
+        if (params.p_actualizar_observaciones) pago.observaciones = params.p_observaciones ?? null;
+        return { data: [{ ok: true, error_code: null }], error: null };
+      }
+      if (name === "campa_observar_pago_campamento") {
+        if (mockDb.simulateDbErrorMessage) {
+          return { data: null, error: { message: mockDb.simulateDbErrorMessage } };
+        }
+        if (mockDb.simulateConcurrentDeleteOnUpdate) {
+          return { data: [{ ok: false, error_code: "PAGO_NOT_FOUND" }], error: null };
+        }
+        const pago = (mockDb.pagos || []).find((p) => p.id === params.p_pago_id);
+        if (!pago) return { data: [{ ok: false, error_code: "PAGO_NOT_FOUND" }], error: null };
+        if (pago.estado !== "PENDIENTE") {
+          return { data: [{ ok: false, error_code: "INVALID_PAGO_STATE" }], error: null };
+        }
+        pago.estado = "RECHAZADO";
+        pago.motivo_rechazo = params.p_motivo;
+        pago.verificado_por = params.p_coordinador;
+        pago.verificado_at = new Date().toISOString();
+        return { data: [{ ok: true, error_code: null }], error: null };
+      }
       return { data: null, error: { message: `RPC no mockeada: ${name}` } };
     },
     storage: {
@@ -757,15 +815,19 @@ async function runSuite() {
   assert.equal(okActualizar.ok, true);
   assert.equal(mockDb.pagos.find((p) => p.id === "pago-etapa-1").es_efectivo, true);
 
+  const okObservar = await observarPagoCampamento("pago-etapa-1", "Comprobante borroso", "1");
+  assert.equal(okObservar.ok, true);
+  assert.equal(mockDb.pagos.find((p) => p.id === "pago-etapa-1").estado, "RECHAZADO");
+
   const okAprobar = await aprobarPagoCampamento("pago-etapa-1", "1", {
     observaciones: "Verificado OK",
   });
   assert.equal(okAprobar.ok, true);
   assert.equal(mockDb.pagos.find((p) => p.id === "pago-etapa-1").estado, "APROBADO");
 
-  const okObservar = await observarPagoCampamento("pago-etapa-1", "Comprobante borroso", "1");
-  assert.equal(okObservar.ok, true);
-  assert.equal(mockDb.pagos.find((p) => p.id === "pago-etapa-1").estado, "RECHAZADO");
+  const blockedObservarAprobado = await observarPagoCampamento("pago-etapa-1", "Intento sobre aprobado", "1");
+  assert.equal(blockedObservarAprobado.ok, false);
+  assert.equal(mockDb.pagos.find((p) => p.id === "pago-etapa-1").estado, "APROBADO");
 
   const formDataValido = new FormData();
   formDataValido.set("inscriptoId", "ins-etapa-1");

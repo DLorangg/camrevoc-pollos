@@ -556,19 +556,25 @@ export default function SaldoPersonaPanel({
                   </span>
 
                   {!yaRevertido && !esReversion && revirtiendoId !== m.id && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setErrorMsg(null);
-                        setSuccessMsg(null);
-                        setRevirtiendoId(m.id);
-                        setMotivoReversion("");
-                      }}
-                      className="inline-flex items-center gap-1 font-bold text-slate-600 hover:text-rose-700 cursor-pointer"
-                    >
-                      <RotateCcw className="h-3 w-3" />
-                      Revertir
-                    </button>
+                    m.referencia_origen?.startsWith("campamento:solicitud-saldo:") ? (
+                      <span className="text-[10px] font-semibold text-amber-800">
+                        Gestionar reversión desde «Solicitudes Saldo»
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setErrorMsg(null);
+                          setSuccessMsg(null);
+                          setRevirtiendoId(m.id);
+                          setMotivoReversion("");
+                        }}
+                        className="inline-flex items-center gap-1 font-bold text-slate-600 hover:text-rose-700 cursor-pointer"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Revertir
+                      </button>
+                    )
                   )}
                 </div>
 

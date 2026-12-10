@@ -320,6 +320,12 @@ export default function FichaInscriptoModal({
                         </div>
                       )}
 
+                      {p.estado === "REVERTIDO" && p.motivo_rechazo && (
+                        <div className="rounded-xl border border-slate-300 bg-slate-100 p-2.5 text-xs text-slate-700 font-medium">
+                          <strong>Motivo de reversión:</strong> {p.motivo_rechazo}
+                        </div>
+                      )}
+
                       {/* Auditoría */}
                       {(p.verificado_por || p.registrado_por) && (
                         <div className="text-[11px] text-slate-400 flex flex-wrap gap-x-4">

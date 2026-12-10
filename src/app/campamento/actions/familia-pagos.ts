@@ -12,6 +12,7 @@ import {
   calcularSaldoAplicableMaximo,
   validarMontosSolicitudPagoSaldo,
 } from "@/lib/campamento/pagos-saldo";
+import { extraerPathComprobanteCampamento } from "@/lib/campamento/comprobante-storage";
 import type { DisponibilidadSaldoCampamentoDTO } from "@/types/campamento";
 
 // ─── Constantes de Seguridad, Tokens, Rate Limiting e Idempotencia ──────────
@@ -51,7 +52,9 @@ type RateLimitScope =
   | "familia_buscar_dni_ip"
   | "familia_buscar_dni_dni"
   | "familia_subir_pago_ip"
-  | "familia_subir_pago_dni";
+  | "familia_subir_pago_dni"
+  | "familia_consultar_saldo_ip"
+  | "familia_consultar_saldo_dni";
 
 interface RateLimitConfig {
   scope: RateLimitScope;
@@ -104,6 +107,27 @@ const RATE_LIMIT_SUBIR_PAGO_DNI_DEGRADED: RateLimitConfig = {
   scope: "familia_subir_pago_dni",
   maxAttempts: 2,
   windowSeconds: 900, // 15 minutos
+  blockSeconds: 1800, // 30 minutos
+};
+
+const RATE_LIMIT_CONSULTAR_SALDO_IP: RateLimitConfig = {
+  scope: "familia_consultar_saldo_ip",
+  maxAttempts: 15,
+  windowSeconds: 600, // 10 minutos
+  blockSeconds: 900, // 15 minutos
+};
+
+const RATE_LIMIT_CONSULTAR_SALDO_DNI: RateLimitConfig = {
+  scope: "familia_consultar_saldo_dni",
+  maxAttempts: 10,
+  windowSeconds: 600, // 10 minutos
+  blockSeconds: 900, // 15 minutos
+};
+
+const RATE_LIMIT_CONSULTAR_SALDO_DNI_DEGRADED: RateLimitConfig = {
+  scope: "familia_consultar_saldo_dni",
+  maxAttempts: 5,
+  windowSeconds: 600, // 10 minutos
   blockSeconds: 1800, // 30 minutos
 };
 
@@ -604,7 +628,7 @@ async function verificarRateLimitCampamento(
   supabase: ReturnType<typeof createCampamentoClient>,
   config: RateLimitConfig,
   subjectKey: string,
-): Promise<{ allowed: boolean; error?: string }> {
+): Promise<{ allowed: boolean; error?: string; invalidScope?: boolean }> {
   const secret = getCampaSecret();
   if (!secret) {
     console.error("[familia-pagos] Secreto de servidor no disponible para rate limiting.");
@@ -626,6 +650,18 @@ async function verificarRateLimitCampamento(
     });
 
     if (error) {
+      const errCode = String((error as { code?: string }).code || "").toUpperCase();
+      const errMsg = String((error as { message?: string }).message || "");
+      const isInvalidScope =
+        errMsg.includes("INVALID_RATE_LIMIT_SCOPE") ||
+        (errCode === "22023" && errMsg.toLowerCase().includes("scope"));
+      if (isInvalidScope) {
+        return {
+          allowed: false,
+          invalidScope: true,
+          error: "Migración de saldos pendiente.",
+        };
+      }
       console.error(`[familia-pagos] Error al evaluar rate limit (${config.scope}).`);
       return {
         allowed: false,
@@ -2945,8 +2981,145 @@ function mapearErrorCrearSolicitudSaldoRpc(
       return "Para pagos en efectivo debés indicar quién recibió el dinero.";
     case "IDEMPOTENCY_KEY_CONFLICT":
       return "Esta solicitud ya fue registrada previamente. Recargá la página para verificar el estado.";
+    case "IDEMPOTENCY_KEY_PAYLOAD_MISMATCH":
+      return "Esta solicitud ya fue registrada con otros importes. Recargá la página para verificar el estado.";
     default:
       return "No se pudo registrar la solicitud de pago con saldo a favor. Intentá nuevamente.";
+  }
+}
+
+/**
+ * A-04: Deriva siempre la `idempotency_key` persistida en servidor mediante HMAC-SHA256
+ * ligada al `dni` y la `modalidad`. Impide colisiones u oráculos entre participantes distintos
+ * aunque un cliente envíe una clave arbitraria o repetida.
+ */
+function derivarIdempotencyKeySolicitudSaldoServidor(params: {
+  secret: string;
+  modalidad: "solo-saldo" | "saldo-comp";
+  dni: string;
+  clientKey?: string | null;
+  fallbackSeed: string;
+}): string {
+  const cleanedClient =
+    typeof params.clientKey === "string" && params.clientKey.trim().length >= 8
+      ? params.clientKey.trim().slice(0, 160)
+      : params.fallbackSeed;
+  const digest = createHmac("sha256", params.secret)
+    .update(`campa_sol_saldo_idem:v2:${params.modalidad}:${params.dni}:${cleanedClient}`, "utf8")
+    .digest("hex")
+    .slice(0, 48);
+  return `fam-sol-v2:${params.modalidad}:${digest}`;
+}
+
+async function aplicarRateLimitsConsultarSaldo(
+  supabase: ReturnType<typeof createCampamentoClient>,
+  dni: string,
+): Promise<
+  | { allowed: true }
+  | { allowed: false; migracionPendiente?: boolean; error: string }
+> {
+  const ipResolution = await resolveTrustedClientIp();
+  const requireTrustedIp = process.env.CAMPAMENTO_REQUIRE_TRUSTED_IP === "true";
+
+  if (ipResolution.ip) {
+    const ipRateCheck = await verificarRateLimitCampamento(
+      supabase,
+      RATE_LIMIT_CONSULTAR_SALDO_IP,
+      `ip:${ipResolution.ip}`,
+    );
+    if (!ipRateCheck.allowed) {
+      if (ipRateCheck.invalidScope) {
+        return { allowed: false, migracionPendiente: true, error: ipRateCheck.error || "Migración pendiente." };
+      }
+      return { allowed: false, error: ipRateCheck.error || "Demasiados intentos." };
+    }
+  } else {
+    registrarEventoSinIpConfiable("buscar_dni", ipResolution.reason, requireTrustedIp);
+    if (requireTrustedIp) {
+      return {
+        allowed: false,
+        error: "No se pudo validar el origen de red de la solicitud. Intentá nuevamente.",
+      };
+    }
+  }
+
+  const dniConfig = ipResolution.ip
+    ? RATE_LIMIT_CONSULTAR_SALDO_DNI
+    : RATE_LIMIT_CONSULTAR_SALDO_DNI_DEGRADED;
+  const dniRateCheck = await verificarRateLimitCampamento(supabase, dniConfig, `dni:${dni}`);
+  if (!dniRateCheck.allowed) {
+    if (dniRateCheck.invalidScope) {
+      return { allowed: false, migracionPendiente: true, error: dniRateCheck.error || "Migración pendiente." };
+    }
+    return { allowed: false, error: dniRateCheck.error || "Demasiados intentos." };
+  }
+
+  return { allowed: true };
+}
+
+/**
+ * A-01: Reconcilia de forma estrictamente conservadora el comprobante en Storage
+ * contra `public.solicitudes_pago_saldo` antes de autorizar cualquier borrado.
+ * - Ante error de lectura/red: NUNCA elimina el archivo (`AMBIGUO`).
+ * - Si la solicitud registrada referencia `filePath`: CONSERVA el archivo (`CONFIRMADO_MISMO_ARCHIVO`).
+ * - Si la solicitud registrada referencia OTRO archivo distinto: autoriza borrar solo este huérfano (`SUPERADO_OTRO_ARCHIVO`).
+ * - Si se confirma inexistencia (`data === null` y `error === null`): `NO_REGISTRADO`.
+ */
+async function reconciliarComprobanteSolicitudSaldo(
+  supabase: ReturnType<typeof createCampamentoClient>,
+  params: {
+    idempotencyKey: string;
+    filePath: string;
+  },
+): Promise<
+  | { estado: "CONFIRMADO_MISMO_ARCHIVO" }
+  | { estado: "SUPERADO_OTRO_ARCHIVO" }
+  | { estado: "NO_REGISTRADO" }
+  | { estado: "AMBIGUO" }
+> {
+  try {
+    const { data, error } = await supabase
+      .from("solicitudes_pago_saldo")
+      .select("id, comprobante_url, metadata")
+      .eq("idempotency_key", params.idempotencyKey)
+      .maybeSingle();
+
+    if (error) {
+      return { estado: "AMBIGUO" };
+    }
+
+    if (!data || !data.id) {
+      return { estado: "NO_REGISTRADO" };
+    }
+
+    const meta =
+      data.metadata && typeof data.metadata === "object" && !Array.isArray(data.metadata)
+        ? (data.metadata as Record<string, unknown>)
+        : null;
+    const storedMetaPath = typeof meta?.storage_path === "string" ? meta.storage_path.trim() : null;
+    const extractedPath = extraerPathComprobanteCampamento(
+      data.comprobante_url,
+      process.env.NEXT_PUBLIC_CAMPAMENTO_SUPABASE_URL,
+    );
+    const rawUrl = typeof data.comprobante_url === "string" ? data.comprobante_url.trim() : "";
+
+    const esMismoArchivo =
+      storedMetaPath === params.filePath ||
+      extractedPath === params.filePath ||
+      rawUrl === params.filePath ||
+      rawUrl.endsWith(`/${params.filePath}`);
+
+    if (esMismoArchivo) {
+      return { estado: "CONFIRMADO_MISMO_ARCHIVO" };
+    }
+
+    if (storedMetaPath || extractedPath || rawUrl) {
+      return { estado: "SUPERADO_OTRO_ARCHIVO" };
+    }
+
+    return { estado: "AMBIGUO" };
+  } catch {
+    return { estado: "AMBIGUO" };
   }
 }
 
@@ -3150,6 +3323,28 @@ export async function consultarDisponibilidadSaldoCampamento(input: {
   }
 
   const supabase = createCampamentoClient();
+
+  // M-01: rate limiting independiente por IP y por DNI (con degradación segura pre-M9)
+  const rateCheck = await aplicarRateLimitsConsultarSaldo(supabase, dni);
+  if (!rateCheck.allowed) {
+    if (rateCheck.migracionPendiente) {
+      return {
+        ok: true,
+        migracionPendiente: true,
+        disponibilidad: {
+          tieneSaldoDisponible: false,
+          saldoAplicableMaximo: 0,
+          cubreTotalidadDeuda: false,
+          remanenteMinimo: 0,
+          deudaActual: 0,
+          solicitudesPendientes: [],
+          montoSaldoPendienteTotal: 0,
+        },
+      };
+    }
+    return { ok: false, error: rateCheck.error };
+  }
+
   const ctx = await obtenerContextoSaldoInscriptoServidor(supabase, dni);
   if (!ctx.ok) {
     if (ctx.migracionPendiente) {
@@ -3237,13 +3432,13 @@ export async function solicitarPagoSoloSaldoFamilia(
       ? input.observaciones.trim().slice(0, MAX_OBSERVACIONES_LENGTH) || null
       : null;
 
-  const idempotencyKey =
-    typeof input.idempotencyKey === "string" && input.idempotencyKey.trim().length >= 8
-      ? input.idempotencyKey.trim().slice(0, 160)
-      : `fam-sol-saldo:${createHmac("sha256", secret)
-          .update(`solo-saldo:${dni}:${validacionMontos.montoSaldo}:${tokenPayload.iat}`, "utf8")
-          .digest("hex")
-          .slice(0, 40)}`;
+  const idempotencyKey = derivarIdempotencyKeySolicitudSaldoServidor({
+    secret,
+    modalidad: "solo-saldo",
+    dni,
+    clientKey: input.idempotencyKey,
+    fallbackSeed: `solo-saldo:${dni}:${validacionMontos.montoSaldo}:${tokenPayload.iat}`,
+  });
 
   const supabase = createCampamentoClient();
   const rateCheck = await aplicarRateLimitsSubidaPago(supabase, [dni], "subir_pago");
@@ -3364,16 +3559,14 @@ export async function prepararSolicitudPagoSaldoConComplemento(
       ? input.observaciones.trim().slice(0, MAX_OBSERVACIONES_LENGTH) || null
       : null;
 
-  const idempotencyKey =
-    typeof input.idempotencyKey === "string" && input.idempotencyKey.trim().length >= 8
-      ? input.idempotencyKey.trim().slice(0, 160)
-      : `fam-sol-saldo-comp:${createHmac("sha256", secret)
-          .update(
-            `comp:${dni}:${validacionMontos.montoSaldo}:${validacionMontos.montoComplemento}:${validacionArchivo.sha256}`,
-            "utf8",
-          )
-          .digest("hex")
-          .slice(0, 40)}`;
+  // A-04: clave de idempotencia siempre aislada por HMAC+DNI en servidor
+  const idempotencyKey = derivarIdempotencyKeySolicitudSaldoServidor({
+    secret,
+    modalidad: "saldo-comp",
+    dni,
+    clientKey: input.idempotencyKey,
+    fallbackSeed: `comp:${dni}:${validacionMontos.montoSaldo}:${validacionMontos.montoComplemento}:${validacionArchivo.sha256}`,
+  });
 
   const supabase = createCampamentoClient();
   const rateCheck = await aplicarRateLimitsSubidaPago(supabase, [dni], "preparar_pago");
@@ -3381,22 +3574,41 @@ export async function prepararSolicitudPagoSaldoConComplemento(
     return { ok: false, error: rateCheck.error };
   }
 
-  // Verificar duplicado idempotente antes de subir a Storage
-  const { data: existingSol } = await supabase
-    .from("solicitudes_pago_saldo")
-    .select("id")
-    .eq("idempotency_key", idempotencyKey)
-    .maybeSingle();
-
-  if (existingSol?.id) {
-    return { ok: true, yaRegistrado: true };
-  }
-
-  // Prevalidación en vivo de saldo y deuda antes de autorizar subida
+  // Prevalidación en vivo de identidad, saldo y deuda antes de autorizar subida
   const ctx = await obtenerContextoSaldoInscriptoServidor(supabase, dni);
   if (!ctx.ok) {
     return { ok: false, error: ctx.error };
   }
+
+  // A-04: verificar duplicado idempotente acotado estrictamente al `inscripto_id` y fail-closed
+  const { data: existingSol, error: existingSolError } = await supabase
+    .from("solicitudes_pago_saldo")
+    .select("id, monto_saldo, monto_complemento")
+    .eq("idempotency_key", idempotencyKey)
+    .eq("inscripto_id", ctx.inscriptoId)
+    .maybeSingle();
+
+  if (existingSolError) {
+    return {
+      ok: false,
+      error: esErrorTablaMigracionPendiente(existingSolError)
+        ? "Esta funcionalidad aún no está habilitada en la base de datos."
+        : "No se pudo verificar el estado previo de la solicitud. Intentá nuevamente.",
+    };
+  }
+
+  if (existingSol?.id) {
+    const mismoSaldo = Number(existingSol.monto_saldo) === validacionMontos.montoSaldo;
+    const mismoComp = Number(existingSol.monto_complemento) === validacionMontos.montoComplemento;
+    if (!mismoSaldo || !mismoComp) {
+      return {
+        ok: false,
+        error: mapearErrorCrearSolicitudSaldoRpc("IDEMPOTENCY_KEY_PAYLOAD_MISMATCH"),
+      };
+    }
+    return { ok: true, yaRegistrado: true };
+  }
+
   const calc = calcularSaldoAplicableMaximo({
     saldoDisponibleReal: ctx.saldoReal,
     saldoComprometidoPendiente: ctx.saldoComprometidoPendiente,
@@ -3468,6 +3680,7 @@ export async function prepararSolicitudPagoSaldoConComplemento(
 /**
  * Paso 2 para pago combinado: verifica tamaño, magic bytes y SHA-256 reales del
  * comprobante en Storage y registra la solicitud PENDIENTE mediante la RPC atómica.
+ * A-01: reconciliación conservadora antes de borrar cualquier archivo en Storage.
  */
 export async function confirmarSolicitudPagoSaldoConComplemento(
   uploadAuthToken: string,
@@ -3504,11 +3717,18 @@ export async function confirmarSolicitudPagoSaldoConComplemento(
   const fileCheck = await verificarArchivoSubidoEnStorage(supabase, fakeUploadPayload);
   if (!fileCheck.ok) {
     if (fileCheck.kind === "INVALID_FILE") {
-      await compensarArchivoHuerfanoStorage(
-        supabase,
-        p.filePath,
-        "[confirmarSolicitudPagoSaldoConComplemento]",
-      );
+      // Nunca borrar un archivo que ya estuviera asociado a una solicitud confirmada
+      const reconc = await reconciliarComprobanteSolicitudSaldo(supabase, {
+        idempotencyKey: p.idempotencyKey,
+        filePath: p.filePath,
+      });
+      if (reconc.estado === "NO_REGISTRADO" || reconc.estado === "SUPERADO_OTRO_ARCHIVO") {
+        await compensarArchivoHuerfanoStorage(
+          supabase,
+          p.filePath,
+          "[confirmarSolicitudPagoSaldoConComplemento]",
+        );
+      }
     }
     return { ok: false, error: fileCheck.error };
   }
@@ -3518,9 +3738,10 @@ export async function confirmarSolicitudPagoSaldoConComplemento(
     .getPublicUrl(p.filePath);
   const comprobanteUrl = urlData?.publicUrl || p.filePath;
 
-  const { data: rpcData, error: rpcError } = await supabase.rpc(
-    "campa_crear_solicitud_pago_saldo",
-    {
+  let rpcData: unknown = null;
+  let rpcError: unknown = null;
+  try {
+    const res = await supabase.rpc("campa_crear_solicitud_pago_saldo", {
       p_dni: p.dni,
       p_monto_saldo: p.montoSaldo,
       p_monto_complemento: p.montoComplemento,
@@ -3536,29 +3757,60 @@ export async function confirmarSolicitudPagoSaldoConComplemento(
         modalidad: p.esEfectivo ? "SALDO_MAS_EFECTIVO" : "SALDO_MAS_TRANSFERENCIA",
         storage_path: p.filePath,
       },
-    },
-  );
+    });
+    rpcData = res.data;
+    rpcError = res.error;
+  } catch (err) {
+    rpcError = err;
+  }
 
+  // A-01: ante error ambiguo de transporte/RPC (ej. timeout post-COMMIT),
+  // reconciliar contra DB antes de decidir. NUNCA eliminar el archivo en ambigüedad.
   if (rpcError) {
-    console.error("[confirmarSolicitudPagoSaldoConComplemento] Error en RPC de solicitud.");
-    await compensarArchivoHuerfanoStorage(
-      supabase,
-      p.filePath,
-      "[confirmarSolicitudPagoSaldoConComplemento]",
-    );
+    console.error("[confirmarSolicitudPagoSaldoConComplemento] Error en RPC de solicitud. Iniciando reconciliación.");
+    const reconc = await reconciliarComprobanteSolicitudSaldo(supabase, {
+      idempotencyKey: p.idempotencyKey,
+      filePath: p.filePath,
+    });
+
+    if (reconc.estado === "CONFIRMADO_MISMO_ARCHIVO") {
+      return { ok: true, yaRegistrado: true };
+    }
+
+    if (reconc.estado === "SUPERADO_OTRO_ARCHIVO") {
+      await compensarArchivoHuerfanoStorage(
+        supabase,
+        p.filePath,
+        "[confirmarSolicitudPagoSaldoConComplemento]",
+      );
+      return { ok: true, yaRegistrado: true };
+    }
+
+    // AMBIGUO o NO_REGISTRADO tras error de transporte: conservar archivo por seguridad
     return {
       ok: false,
-      error: "No se pudo registrar la solicitud de pago con saldo. Intentá nuevamente.",
+      error:
+        "Ocurrió un problema de conexión al confirmar la solicitud. Tu comprobante fue resguardado; verificá el estado de cuenta antes de reintentar.",
     };
   }
 
-  const row = Array.isArray(rpcData) ? rpcData[0] : rpcData;
+  const row = (Array.isArray(rpcData) ? rpcData[0] : rpcData) as
+    | { ok?: boolean; error_code?: string; already_existed?: boolean; saldo_disponible?: number; deuda_actual?: number }
+    | null;
+
   if (!row || row.ok !== true) {
-    await compensarArchivoHuerfanoStorage(
-      supabase,
-      p.filePath,
-      "[confirmarSolicitudPagoSaldoConComplemento]",
-    );
+    // Rechazo determinista de negocio: verificar antes de borrar para no tocar nunca un archivo referenciado
+    const reconc = await reconciliarComprobanteSolicitudSaldo(supabase, {
+      idempotencyKey: p.idempotencyKey,
+      filePath: p.filePath,
+    });
+    if (reconc.estado === "NO_REGISTRADO" || reconc.estado === "SUPERADO_OTRO_ARCHIVO") {
+      await compensarArchivoHuerfanoStorage(
+        supabase,
+        p.filePath,
+        "[confirmarSolicitudPagoSaldoConComplemento]",
+      );
+    }
     return {
       ok: false,
       error: mapearErrorCrearSolicitudSaldoRpc(
@@ -3570,11 +3822,19 @@ export async function confirmarSolicitudPagoSaldoConComplemento(
   }
 
   if (row.already_existed) {
-    await compensarArchivoHuerfanoStorage(
-      supabase,
-      p.filePath,
-      "[confirmarSolicitudPagoSaldoConComplemento]",
-    );
+    // A-01: si el reintento vino con el MISMO uploadAuthToken, `p.filePath` ES el archivo
+    // guardado en la solicitud ganadora -> CONSERVARLO. Solo borrar si pertenece a otro archivo.
+    const reconc = await reconciliarComprobanteSolicitudSaldo(supabase, {
+      idempotencyKey: p.idempotencyKey,
+      filePath: p.filePath,
+    });
+    if (reconc.estado === "SUPERADO_OTRO_ARCHIVO") {
+      await compensarArchivoHuerfanoStorage(
+        supabase,
+        p.filePath,
+        "[confirmarSolicitudPagoSaldoConComplemento]",
+      );
+    }
     return { ok: true, yaRegistrado: true };
   }
 
