@@ -1,13 +1,13 @@
 # Auditoría Técnica — Integración de Saldos a Favor en Pagos de Campamentos (Migración 9 + 9b)
 
 - **Fecha:** 2026-12-10
-- **Rama:** `feat/bajas-devoluciones-galerias-privadas` (PR #12 sobre `main` `5514998`)
+- **Rama / Integración:** PR #12 integrado en `main` (`b367e19632426dff85fe1b8031125943e8f6ce59`)
 - **Migración 9:** `docs/sql/2026-campamento-pagos-con-saldo.sql`
   - **SHA-256:** `d2543829e7f9fb856877f721147c0c01c138f915e4884a6dd3f5f9d557e6ec6e`
   - **Estado en Producción (`camrevoc-campa`, `bsqwvekgxyrdhyutpdlr`):** **APLICADA Y VALIDADA EN PRODUCCIÓN** el `10/12/2026` (`POSTCHECK_OK`, PostgreSQL `17.6`).
 - **Migración 9b (post-despliegue):** `docs/sql/2026-campamento-pagos-revoke-direct-writes.sql`
   - **SHA-256:** `c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`
-  - **Estado en Producción:** **PENDIENTE** (se aplicará exclusivamente después de mergear PR #12, desplegar Production y verificar smoke tests).
+  - **Estado en Producción (`camrevoc-campa`, `bsqwvekgxyrdhyutpdlr`):** **APLICADA Y VALIDADA EN PRODUCCIÓN** el `10/12/2026` (`POSTCHECK_M9B_OK`, PostgreSQL `17.6`).
 
 ---
 
@@ -92,11 +92,34 @@ Antes de ejecutar Migración 9 en `camrevoc-campa` (plan `Free`, sin backups adm
 
 ---
 
-## 5. Procedimiento Seguro de Despliegue (En Orden)
+## 5. Ejecución de Migración 9b y Validación Funcional Final (`10/12/2026`)
 
-1. **C-01 Preview isolation:** **COMPLETADO** (Preview sin variables de Supabase ni credenciales productivas; 12 deployments Preview `Ready` históricos eliminados; `Current Production` intacto).
+### Migración 9b en Producción
+- **Proyecto:** `camrevoc-campa` (`bsqwvekgxyrdhyutpdlr`) · **Motor:** PostgreSQL `17.6`
+- **Archivo ejecutado:** `docs/sql/2026-campamento-pagos-revoke-direct-writes.sql` (`SHA-256`: `c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`)
+- **Respaldo previo a M9b:** dump nativo PostgreSQL en formato `CUSTOM` (`01-camrevoc-campa-pre-m9b.dump`, checksum verificado y catálogo validado con `pg_restore --list`).
+- **Resultado del post-check:** **`POSTCHECK_M9B_OK`**
+  - `service_role` sobre `public.pagos`: **únicamente `SELECT`** (`INSERT`, `UPDATE` y `DELETE` revocados definitivamente).
+  - **11 RPC** verificadas con firma exacta.
+  - **2 triggers** de protección habilitados en modo normal (`tgenabled IN ('O', 'A')`).
+  - `RLS + FORCE ROW LEVEL SECURITY` verificados en `campa_internal.tx_capabilities` y `public.solicitudes_pago_saldo` (`service_role` sin `USAGE` en `campa_internal`).
+  - **`0` drift** respecto a la línea base (`personas=194`, `inscriptos=191`, `pagos=49`, `devoluciones=0`, `saldos_movimientos=34`, `neto_saldos=1.462.750`, `ravioles_pedidos=2`).
+
+### Validación Funcional Posterior en Production (`https://camrevoc.com.ar`)
+- **Deployment activo:** `EsVEtWcmu5zZXGvkvsLSZGoqng1o` (`Ready`, `main` · `b367e19`).
+- **Smoke tests GET:** **10/10 rutas** (`/pollos`, `/pollos/admin`, `/buzos`, `/buzos/admin`, `/convivencia`, `/convivencia/admin`, `/campamento/pagos`, `/campamento/admin-general`, `/ravioles`, `/ravioles/admin`) operativas con HTTP `200` y redirecciones limpias a `/login`.
+- **Galerías privadas:** protegidas; acceso sin sesión al endpoint de archivo privado rechazado con HTTP `401` (`{"error":"No autorizado."}`).
+- **Paneles autenticados (solo lectura):** `/campamento/admin-general` (`Saldos a favor (34)` `\$ 1.462.750`, `Solicitudes Saldo (0)`, `Galerías (2)`) y `/ravioles/admin` (`Pedidos (2)`, `Historial de Saldos (34)`) sin errores.
+- **Runtime Logs de Vercel (`dpl_EsVEtWcmu5zZXGvkvsLSZGoqng1o`):** **`0` errores `5xx`**, **`0` errores PostgreSQL** (`42501`, `permission denied`, `PGRST125`).
+- **Alcance de pruebas de escritura:** las escrituras funcionales **no** se ejecutaron en producción para preservar la integridad contable y evitar registros permanentes en el libro mayor inmutable; las pruebas automatizadas locales (`10/10` suites Node.js y `6/6` suites PostgreSQL `17.6` real con concurrencia, capacidades negativas y M9+M9b) sí fueron ejecutadas y aprobadas al 100%.
+
+---
+
+## 6. Estado Final de Despliegue (Completado)
+
+1. **C-01 Preview isolation:** **COMPLETADO**.
 2. **Migración 9 (`2026-campamento-pagos-con-saldo.sql`):** **APLICADA Y VALIDADA EN PRODUCCIÓN** (`POSTCHECK_OK`).
-3. **PR #12:** **PENDIENTE** de autorización para salir de Draft y hacer merge a `main`.
-4. **Deploy de Production:** pendiente tras el merge de PR #12.
-5. **Smoke tests de la aplicación desplegada:** verificación funcional y de seguridad en Production.
-6. **Migración 9b (`docs/sql/2026-campamento-pagos-revoke-direct-writes.sql`):** **PENDIENTE** — aplicar exclusivamente **después** de verificar el deploy en Production (`SHA-256`: `c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`) para revocar `INSERT` y `UPDATE` directos de `service_role` sobre `public.pagos`.
+3. **PR #12:** **INTEGRADO EN `main`** (`b367e19632426dff85fe1b8031125943e8f6ce59`).
+4. **Deploy de Production:** **COMPLETADO Y `Ready`** (`EsVEtWcmu5zZXGvkvsLSZGoqng1o`).
+5. **Smoke tests y corrección de `NEXT_PUBLIC_SUPABASE_URL`:** **COMPLETADOS** (`10/10` rutas + `0` errores en Runtime Logs).
+6. **Migración 9b (`docs/sql/2026-campamento-pagos-revoke-direct-writes.sql`):** **APLICADA Y VALIDADA EN PRODUCCIÓN** (`POSTCHECK_M9B_OK`, `SHA-256`: `c947832ea2c7a38c4f1e7833de2bda44bcfceca3bcf659b96e57c370b646290e`).
