@@ -16,14 +16,21 @@ Bienvenido al repositorio de **CAMREVOC (Casa Salesiana Don Bosco Neuquén)**. E
 
 ## 1. Fuente de Verdad y Contexto Permanente
 - **`docs/` es la única fuente de verdad documental** del proyecto.
+- **Referencia de continuidad vigente:** `docs/continuidad/ESTADO_PROYECTO_2026-12-11.md` es el documento canónico de continuidad actual (estado de producción, migraciones aplicadas, Git e infraestructura).
+- **Documentos de continuidad históricos:** los archivos en `docs/continuidad/` con fechas anteriores (como `ESTADO_PROYECTO_2026-12-03.md`) son registros históricos y **no deben usarse como estado actual**.
+- **Verificación real obligatoria:** antes de hacer afirmaciones sobre código, ramas, despliegues o base de datos, el agente DEBE comprobar el estado real del código, de Git, de producción y de la base de datos (sin ejecutar cambios no autorizados). **Nunca asumir que el estado de producción coincide con el último commit de GitHub.**
 - **Jerarquía de resolución:**
   1. Las **decisiones humanas registradas en `docs/decisions.md`** tienen prioridad absoluta sobre cualquier documentación histórica, suposición previa o comentario antiguo.
   2. El **código real actual** tiene prioridad para describir el comportamiento vigente de la aplicación.
-  3. La documentación de arquitectura y base de datos (`docs/architecture.md`, `docs/database.md`) rige las convenciones técnicas.
+  3. El documento de continuidad vigente (`docs/continuidad/ESTADO_PROYECTO_2026-12-11.md`) y los informes de auditoría (`docs/audits/`) prevalecen sobre menciones antiguas de estado de migraciones o despliegue.
+  4. La documentación de arquitectura y base de datos (`docs/architecture.md`, `docs/database.md`) rige las convenciones técnicas.
 - **Antes de modificar código:** El agente DEBE leer la documentación correspondiente al módulo afectado:
+  - Continuidad vigente: `docs/continuidad/ESTADO_PROYECTO_2026-12-11.md`.
   - Arquitectura transversal: `docs/architecture.md`, `docs/database.md`, `docs/decisions.md`.
   - Gran Pollada: `docs/pollos/README.md`, `docs/pollos/business-rules.md`, `docs/pollos/flujo.md`.
   - Campamentos: `docs/campamentos/README.md`, `docs/campamentos/business-rules.md`, `docs/campamentos/flujo.md`.
+  - Ravioles: `docs/ravioles/README.md`, `docs/ravioles/business-rules.md`, `docs/ravioles/flujo.md`.
+  - Buzos: `docs/buzos/README.md`.
   - Convivencia Familiar: `docs/convivencia/README.md`, `docs/convivencia/business-rules.md`, `docs/convivencia/flujo.md`.
   - Datos bancarios e identidad: `docs/shared/bank-and-identity.md`.
 
@@ -32,6 +39,7 @@ Bienvenido al repositorio de **CAMREVOC (Casa Salesiana Don Bosco Neuquén)**. E
   - `camrevoc-pollos` (`NEXT_PUBLIC_SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY`).
   - `camrevoc-campa` (`NEXT_PUBLIC_CAMPAMENTO_SUPABASE_URL`, `CAMPAMENTO_SUPABASE_SERVICE_ROLE_KEY`).
 - **NO modificar esquemas, tablas ni Storage de Supabase directamente** salvo que el usuario lo solicite de manera explícita e inequívoca.
+- **NO volver a ejecutar migraciones documentadas como aplicadas** sin una decisión humana explícita.
 - Respetar el aislamiento: nunca consultar tablas de Campamentos con el cliente de Pollos ni viceversa.
 
 ## 3. Seguridad y Manejo de Secretos
@@ -48,10 +56,12 @@ Bienvenido al repositorio de **CAMREVOC (Casa Salesiana Don Bosco Neuquén)**. E
 - Respetar la convención `proxy.ts` (Next.js 16) para la protección perimetral de rutas.
 - **No modificar comportamiento no relacionado con la tarea:** Mantener el principio de mínima alteración y preservar docstrings o comentarios existentes.
 
-## 5. Control de Versiones y Git
+## 5. Control de Versiones, Git y Activos Locales
 - **NO hacer commits.**
 - **NO hacer git push.**
 - Salvo solicitud explícita del usuario, el agente debe abstenerse de manipular el historial de Git. El desarrollador humano es la única persona que realiza commits y push al repositorio.
+- **No usar stashes históricos como fuente de verdad funcional.**
+- **No borrar ramas, stashes, backups locales ni archivos privados** (`.env.local`, `private-data/`, `/home/dlorang/backups/camrevoc-campa/`) sin autorización humana explícita.
 
 ## 6. Regla de Documentación Viva
 A partir de ahora, cada cambio de código debe evaluarse también desde el punto de vista de la documentación.

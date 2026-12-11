@@ -1,3 +1,10 @@
+> **ADVERTENCIA — DOCUMENTO HISTÓRICO SUPERADO (03/12/2026)**  
+> Este archivo es un registro histórico del estado del proyecto al **03/12/2026**.  
+> Sus estados de Git, PRs, migraciones SQL, producción y pendientes **quedaron superados** por los eventos posteriores (incluyendo la integración de Ravioles, Migraciones 6–9b en producción, PR #12 y la limpieza de Git del 11/12/2026).  
+> **Para retomar el desarrollo, consultá el documento de continuidad vigente:** [`ESTADO_PROYECTO_2026-12-11.md`](./ESTADO_PROYECTO_2026-12-11.md).
+
+---
+
 # CAMREVOC — Estado del Proyecto y Continuidad (2026-12-03)
 
 > Documento de respaldo operativo y técnico para retomar el desarrollo con total contexto.  
