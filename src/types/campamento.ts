@@ -19,6 +19,7 @@ export interface InscriptoCampamento {
   detalle_alimentario: string | null;
   quiere_aportar: boolean;
   contacto_donacion: string | null;
+  remera_entregada: boolean;
   estado_inscripcion?: EstadoInscripcion;
   baja_at?: string | null;
   baja_por?: string | null;

@@ -137,6 +137,7 @@ Padrón de participantes de los campamentos de verano 2027.
 | `detalle_alimentario` | `TEXT` | `string \| null` | `NULL` | Alergias o restricciones (obligatorio si régimen es `"Otros"`). |
 | `quiere_aportar` | `BOOLEAN` | `boolean` | `DEFAULT false` | Voluntad de donar dinero o insumos. |
 | `contacto_donacion` | `TEXT` | `string \| null` | `NULL` | Teléfono / nombre para coordinar la donación. |
+| `remera_entregada` | `BOOLEAN` | `boolean` | `DEFAULT false NOT NULL` | Indica si el participante ya recibió la remera del campamento (gestionado solo desde coordinación por etapa; migración `docs/sql/2026-campamento-inscriptos-remera-entregada.sql`). |
 | `estado_inscripcion` | `TEXT` | `"ACTIVO" \| "BAJA"` | `DEFAULT 'ACTIVO' NOT NULL` | Estado administrativo de la inscripción (baja lógica, sin borrado físico). |
 | `baja_at` | `TIMESTAMPTZ` | `string \| null` | `NULL` | Fecha y hora de la baja administrativa (`NOT NULL` si `estado_inscripcion = 'BAJA'`). |
 | `baja_por` | `TEXT` | `string \| null` | `NULL` | Coordinador de etapa autenticado que registró la baja. |

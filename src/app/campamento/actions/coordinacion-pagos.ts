@@ -51,6 +51,8 @@ function validarEtapaParam(etapaParam: unknown): string | null {
   return COORDINADORES_POR_ETAPA[etapaNum] ? etapaNum : null;
 }
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Comprueba en el servidor que un inscripto existe y pertenece exactamente a la etapa autorizada.
  */
@@ -59,7 +61,7 @@ async function verificarInscriptoPerteneceAEtapa(
   inscriptoIdRaw: unknown,
   etapaAutorizada: string,
 ): Promise<
-  | { ok: true; inscriptoId: string; estadoInscripcion: "ACTIVO" | "BAJA" }
+  | { ok: true; inscriptoId: string; etapa: string; estadoInscripcion: "ACTIVO" | "BAJA" }
   | { ok: false; error: string }
 > {
   if (typeof inscriptoIdRaw !== "string" || !inscriptoIdRaw.trim()) {
@@ -91,7 +93,12 @@ async function verificarInscriptoPerteneceAEtapa(
   const estadoInscripcion =
     (inscripto as InscriptoCampamento).estado_inscripcion === "BAJA" ? "BAJA" : "ACTIVO";
 
-  return { ok: true, inscriptoId: inscripto.id, estadoInscripcion };
+  return {
+    ok: true,
+    inscriptoId: inscripto.id,
+    etapa: String(inscripto.etapa),
+    estadoInscripcion,
+  };
 }
 
 /**
@@ -327,6 +334,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
 
     return {
       ...inscripto,
+      remera_entregada: Boolean(inscripto.remera_entregada),
       pagos,
       totalPagado: pagadoAprobado,
       saldoRestante: saldo,
@@ -965,6 +973,81 @@ export async function confirmarDevolucionEtapa(
     ok: true,
     monto: Number(row.monto) || 0,
     confirmadoAt: row.confirmado_at || null,
+  };
+}
+
+/**
+ * Server Action exclusiva del panel de coordinación por etapa para marcar o
+ * desmarcar la entrega de remera de un participante activo de la etapa.
+ */
+export async function toggleRemeraEntregadaAction(
+  etapaSlug: string,
+  inscriptoId: string,
+  entregada: boolean,
+): Promise<{ ok: boolean; remera_entregada?: boolean; error?: string }> {
+  const session = await getCampaSession();
+  const etapaAutorizada = session ? validarEtapaParam(session.etapaNum) : null;
+  if (!session || !etapaAutorizada) {
+    return {
+      ok: false,
+      error: "Sesión no válida o expirada. Por favor iniciá sesión nuevamente.",
+    };
+  }
+
+  const etapaSolicitada = validarEtapaParam(etapaSlug);
+  if (!etapaSolicitada || etapaSolicitada !== etapaAutorizada) {
+    return {
+      ok: false,
+      error: "No tenés permisos para modificar participantes de otra etapa.",
+    };
+  }
+
+  const cleanId = typeof inscriptoId === "string" ? inscriptoId.trim() : "";
+  if (!UUID_REGEX.test(cleanId)) {
+    return { ok: false, error: "Identificador de inscripto inválido." };
+  }
+
+  const nuevoValor = Boolean(entregada);
+  const supabase = createCampamentoClient();
+
+  const checkInscripto = await verificarInscriptoPerteneceAEtapa(
+    supabase,
+    cleanId,
+    etapaAutorizada,
+  );
+  if (!checkInscripto.ok) {
+    return { ok: false, error: checkInscripto.error };
+  }
+
+  if (checkInscripto.estadoInscripcion === "BAJA") {
+    return {
+      ok: false,
+      error: "No se puede modificar la entrega de remera de un participante dado de baja.",
+    };
+  }
+
+  const { data: updated, error: updateError } = await supabase
+    .from("inscriptos")
+    .update({ remera_entregada: nuevoValor })
+    .eq("id", checkInscripto.inscriptoId)
+    .eq("etapa", checkInscripto.etapa)
+    .neq("estado_inscripcion", "BAJA")
+    .select("id, remera_entregada")
+    .maybeSingle();
+
+  if (updateError || !updated) {
+    console.error("[toggleRemeraEntregadaAction] Error actualizando entrega de remera.");
+    return {
+      ok: false,
+      error: "No se pudo actualizar el estado de la remera. Intentá nuevamente.",
+    };
+  }
+
+  revalidatePath(`/campamento/etapa/${etapaAutorizada}`);
+
+  return {
+    ok: true,
+    remera_entregada: Boolean(updated.remera_entregada),
   };
 }
 
