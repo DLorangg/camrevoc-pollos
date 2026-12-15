@@ -22,6 +22,9 @@ import {
   XCircle,
   ChevronLeft,
   UserMinus,
+  Shirt,
+  Check,
+  Loader2,
 } from "lucide-react";
 import type {
   InscriptoConPagos,
@@ -31,6 +34,7 @@ import type {
 } from "@/types/campamento";
 import type { CoordinadorConfig } from "@/config/campamento-coordinadores";
 import { logoutCoordinador } from "@/app/campamento/actions/coordinacion-auth";
+import { toggleRemeraEntregadaAction } from "@/app/campamento/actions/coordinacion-pagos";
 import { formatPrecio } from "@/config/campamento";
 import {
   FILTRO_ROL_TODOS,
@@ -56,7 +60,14 @@ interface EtapaDashboardProps {
   esDefaultPin: boolean;
 }
 
-type FiltroEstado = "TODOS" | "PENDIENTES" | "PARCIALES" | "PAGADOS" | "DIFICULTAD";
+type FiltroEstado =
+  | "TODOS"
+  | "PENDIENTES"
+  | "PARCIALES"
+  | "PAGADOS"
+  | "DIFICULTAD"
+  | "REMERA_PENDIENTE"
+  | "REMERA_ENTREGADA";
 type TabDashboard = "INSCRIPTOS" | "PENDIENTES" | "RECHAZADOS" | "BAJAS";
 
 export default function EtapaDashboard({
@@ -79,6 +90,61 @@ export default function EtapaDashboard({
   const [modalPinAbierto, setModalPinAbierto] = useState(false);
   const [esDefaultPin, setEsDefaultPin] = useState(defaultPinInicial);
   const [isLoggingOut, startLogout] = useTransition();
+  const [remeraOverrides, setRemeraOverrides] = useState<Record<string, boolean>>({});
+  const [remeraSavingIds, setRemeraSavingIds] = useState<Record<string, boolean>>({});
+  const [remeraError, setRemeraError] = useState<string | null>(null);
+  const [, startRemeraTransition] = useTransition();
+
+  const isRemeraEntregada = (item: InscriptoConPagos): boolean =>
+    item.id in remeraOverrides ? remeraOverrides[item.id] : Boolean(item.remera_entregada);
+
+  const handleToggleRemera = (item: InscriptoConPagos) => {
+    if (remeraSavingIds[item.id]) return;
+    const estadoAnterior = isRemeraEntregada(item);
+    const nuevoEstado = !estadoAnterior;
+
+    setRemeraError(null);
+    setRemeraOverrides((prev) => ({ ...prev, [item.id]: nuevoEstado }));
+    setRemeraSavingIds((prev) => ({ ...prev, [item.id]: true }));
+
+    startRemeraTransition(async () => {
+      try {
+        const res = await toggleRemeraEntregadaAction(
+          String(etapaConfig.etapaNum),
+          item.id,
+          nuevoEstado,
+        );
+        if (!res.ok) {
+          setRemeraOverrides((prev) => ({ ...prev, [item.id]: estadoAnterior }));
+          setRemeraError(res.error || "No se pudo actualizar la entrega de remera.");
+          return;
+        }
+        setRemeraOverrides((prev) => ({
+          ...prev,
+          [item.id]: Boolean(res.remera_entregada),
+        }));
+      } catch {
+        setRemeraOverrides((prev) => ({ ...prev, [item.id]: estadoAnterior }));
+        setRemeraError("Error de conexión al actualizar la entrega de remera.");
+      } finally {
+        setRemeraSavingIds((prev) => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+      }
+    });
+  };
+
+  const remerasEntregadasCount = useMemo(
+    () =>
+      inscriptos.reduce(
+        (acc, item) =>
+          acc + ((item.id in remeraOverrides ? remeraOverrides[item.id] : Boolean(item.remera_entregada)) ? 1 : 0),
+        0,
+      ),
+    [inscriptos, remeraOverrides],
+  );
 
   const handleLogout = () => {
     startLogout(async () => {
@@ -134,10 +200,18 @@ export default function EtapaDashboard({
         if (filtro === "PARCIALES") return item.estadoPago === "PARCIAL";
         if (filtro === "PAGADOS") return item.estadoPago === "PAGADO";
         if (filtro === "DIFICULTAD") return item.dificultad_pago;
+        if (filtro === "REMERA_PENDIENTE") {
+          const entregada = item.id in remeraOverrides ? remeraOverrides[item.id] : Boolean(item.remera_entregada);
+          return !entregada;
+        }
+        if (filtro === "REMERA_ENTREGADA") {
+          const entregada = item.id in remeraOverrides ? remeraOverrides[item.id] : Boolean(item.remera_entregada);
+          return entregada;
+        }
 
         return true;
       }),
-    [inscriptos, busqueda, filtroRol, filtro],
+    [inscriptos, busqueda, filtroRol, filtro, remeraOverrides],
   );
 
   return (
@@ -430,6 +504,13 @@ export default function EtapaDashboard({
                     Mostrando <strong>{inscriptosFiltrados.length}</strong> de{" "}
                     <strong>{inscriptos.length}</strong> inscriptos
                   </span>
+                  <span
+                    className="inline-flex items-center gap-1 rounded-full bg-slate-100 border border-slate-200 px-2.5 py-0.5 text-[11px] font-bold text-slate-700"
+                    title="Remeras entregadas sobre el total de participantes activos de la etapa"
+                  >
+                    <Shirt className="h-3 w-3 text-[#009B4D]" />
+                    Remeras: {remerasEntregadasCount}/{inscriptos.length}
+                  </span>
                   {cantidadFiltrosActivos > 0 && (
                     <span className="inline-flex items-center rounded-full bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
                       {cantidadFiltrosActivos}{" "}
@@ -485,6 +566,8 @@ export default function EtapaDashboard({
                 { id: "PARCIALES", label: "Pagos Parciales", badgeColor: "bg-amber-100 text-amber-800" },
                 { id: "PAGADOS", label: "Pagados", badgeColor: "bg-emerald-100 text-emerald-800" },
                 { id: "DIFICULTAD", label: "Con Dificultad de Pago", badgeColor: "bg-purple-100 text-purple-800" },
+                { id: "REMERA_PENDIENTE", label: "Remera pendiente" },
+                { id: "REMERA_ENTREGADA", label: "Remera entregada" },
               ].map((f) => (
                 <button
                   key={f.id}
@@ -511,6 +594,25 @@ export default function EtapaDashboard({
               </button>
             )}
           </div>
+            {remeraError && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-semibold text-rose-800"
+              >
+                <span className="flex items-center gap-2">
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600" />
+                  {remeraError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setRemeraError(null)}
+                  className="text-rose-500 hover:text-rose-700 font-bold cursor-pointer"
+                  aria-label="Cerrar error"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
         </section>
 
         {/* Tabla / Lista de Inscriptos */}
@@ -540,6 +642,7 @@ export default function EtapaDashboard({
                     <th className="px-4 py-3">DNI / Rol</th>
                     <th className="px-4 py-3">Alertas & Dieta</th>
                     <th className="px-4 py-3">Estado de Pago</th>
+                    <th className="px-4 py-3">Remera</th>
                     <th className="px-4 py-3 text-right sm:px-6">Acciones</th>
                   </tr>
                 </thead>
@@ -609,6 +712,42 @@ export default function EtapaDashboard({
                               </p>
                             </div>
                           )}
+                        </td>
+
+                        {/* Remera */}
+                        <td className="px-4 py-3.5">
+                          {(() => {
+                            const entregada = isRemeraEntregada(item);
+                            const guardando = Boolean(remeraSavingIds[item.id]);
+                            return (
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={entregada}
+                                disabled={guardando}
+                                onClick={() => handleToggleRemera(item)}
+                                title={
+                                  entregada
+                                    ? "Remera entregada (clic para marcar como pendiente)"
+                                    : "Remera pendiente (clic para marcar como entregada)"
+                                }
+                                className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-bold transition-colors cursor-pointer disabled:cursor-wait disabled:opacity-60 ${
+                                  entregada
+                                    ? "border-emerald-200 bg-emerald-100 text-emerald-800 hover:bg-emerald-200/70"
+                                    : "border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200/80"
+                                }`}
+                              >
+                                {guardando ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : entregada ? (
+                                  <Check className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Shirt className="h-3.5 w-3.5" />
+                                )}
+                                <span>{entregada ? "Entregada" : "Pendiente"}</span>
+                              </button>
+                            );
+                          })()}
                         </td>
 
                         {/* Acciones: Gestionar Pagos + Dar de baja (discreta) */}

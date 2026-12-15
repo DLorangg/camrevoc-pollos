@@ -98,6 +98,8 @@ flowchart TD
    - Muestra el historial de pagos observados, indicando el medio de pago, cobrador, motivo del rechazo y observaciones asociadas. Cuenta con la acción *"Reconsiderar / Aprobar"* con opción de agregar o modificar la observación respaldatoria para subsanar rechazos involuntarios e impactar el saldo.
 4. **Carga Manual de Pagos:**
    - Desde el padrón de inscriptos, el coordinador puede presionar *"Gestionar Pagos"* sobre cualquier participante e ingresar pagos en efectivo o fuera de plataforma indicando el cobrador (por defecto su propio usuario). Estos se registran inmediatamente como `APROBADO` con `subido_por = 'COORDINADOR'`.
+5. **Control de Entrega de Remera:**
+   - Desde la pestaña de inscriptos activos, el coordinador puede marcar o desmarcar la entrega de remera de cada participante (`remera_entregada`), consultar el contador de remeras entregadas de la etapa y filtrar por *Remera pendiente* o *Remera entregada*. Este control está bloqueado para participantes en estado `BAJA` y no modifica Admin General ni las exportaciones.
 
 ### Circuito 4: Consulta y Exportación General (/campamento/admin-general)
 1. **Acceso Seguro:** Ingreso en `/campamento/admin-general/login` con la contraseña general del módulo (`CAMPAMENTO_ADMIN_GENERAL_PASSWORD`), generando una cookie de sesión protegida con token HMAC-SHA256 (`campa_admin_general_session`). No permite acceso con credenciales de etapa.
