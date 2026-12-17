@@ -181,5 +181,20 @@ Para temporadas futuras o revisiones estructurales, se evaluaron tres alternativ
    - **Interacción con Bajas Administrativas:** dar de baja a un participante (`campa_dar_de_baja_inscripto`) rechaza y libera automáticamente cualquier solicitud de pago con saldo en estado `PENDIENTE` asociada a ese inscripto dentro de la misma transacción.
    - **Reversión (`REVERTIDA`):** exclusiva para solicitudes `APROBADA` de participantes **activos y sin devolución registrada** (se bloquea con `INSCRIPTO_DADO_DE_BAJA` o `DEVOLUCION_EXISTENTE` para impedir doble devolución). En una única transacción protegida por capacidades transaccionales de un solo uso (`campa_internal.tx_capabilities`), genera un `CREDITO` compensatorio en `public.saldos_movimientos` (preservando el débito original intacto) y marca los pagos vinculados en `public.pagos` como `REVERTIDO` (inmutables, excluidos de totales aprobados y galerías privadas, con motivo visible en coordinación y Admin General, sin borrado físico). Tanto el servidor como PostgreSQL bloquean la reversión manual aislada de débitos originados por solicitudes aprobadas (`LINKED_TO_SOLICITUD_PAGO_SALDO`).
 
+---
+
+## 12. Fondo de Donaciones y Becas por Etapa (Migración 10 — Aplicada en Producción `2026-12-17`)
+
+1. **Separación Contable Estricta:** El fondo colectivo por etapa (`public.fondos_etapa` y `public.fondos_etapa_movimientos`) es completamente independiente de los saldos individuales (`public.saldos_movimientos`). Los créditos personales de Ravioles (p. ej. animadores con campamento ya pago) permanecen intactos en sus cuentas individuales.
+2. **Roles y Permisos:**
+   - **Admin General / Tesorería:** único rol habilitado para cargar donaciones manuales, aprobar pagos tradicionales con desglose de excedente al fondo, asignar becas (repartiendo montos libres entre uno o varios destinatarios en una misma transacción), revertir asignaciones erróneas y transferir sobrantes entre etapas.
+   - **Coordinación de Etapa:** acceso estrictamente de **solo lectura** al saldo disponible numérico de su etapa en `EtapaDashboard`, sin visibilidad de donantes, notas internas ni comprobantes privados del fondo, y sin permisos de edición/observación sobre pagos con `origen_tipo = 'BECA_FONDO_ETAPA'`.
+3. **Doble Vía de Ingreso:**
+   - **Donación manual directa:** etapa destino (`1` a `7`), monto entero positivo, concepto, donante privado opcional, nota interna opcional y comprobante privado opcional almacenado bajo el prefijo aislado `fondos-etapa/` en `comprobantes-campa`.
+   - **Desglose automático de excedente (`campa_aprobar_pago_con_excedente_fondo`):** cuando un pago tradicional pendiente supera la deuda restante del participante, Tesorería aplica hasta `deuda_actual` al campamento (con texto neutro en `pagos.observaciones`, sin copiar donante ni nota interna) y acredita el excedente al fondo de su etapa en la misma transacción. Si `deuda_actual = 0`, el pago original pasa a `REVERTIDO` y el 100% ingresa al fondo.
+4. **Destinatarios y Tope de Tarifa (`M-03`):** Las becas del fondo solo pueden asignarse a participantes **activos (`ACTIVO`)**, de la **misma etapa** y con rol **`CRVQUISTA`**, respetando siempre `monto <= deuda_actual` y `SUM(montos) <= saldo_disponible_fondo`.
+5. **Visibilidad Familiar:** Descuenta directamente la deuda del campamento. En `/campamento/pagos`, tras confirmar al participante con `pagoToken` (`consultarResumenBecaCampamento`, preservando la allowlist de 12 claves de `buscarInscriptoPorDni`), la familia ve únicamente **`Beca / Fondo de etapa`** y el monto descontado, sin donante ni datos privados.
+6. **Bajas Administrativas sin Devolución en Efectivo de Becas:** Al dar de baja a un participante (`campa_dar_de_baja_inscripto`), toda beca activa (`BECA_FONDO_ETAPA`) se marca `REVERTIDO` y retorna automáticamente al fondo de su **etapa de origen** (`REINTEGRO_BAJA`). Únicamente los pagos realizados con dinero propio (`origen_tipo = 'REGULAR'`) generan un movimiento en `public.devoluciones`.
+
 
 

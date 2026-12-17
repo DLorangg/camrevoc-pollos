@@ -41,6 +41,7 @@ export interface DevolucionCampamento {
 
 export type EstadoPagoRegistro = "PENDIENTE" | "APROBADO" | "RECHAZADO" | "REVERTIDO";
 export type SubidoPor = "FAMILIA" | "COORDINADOR";
+export type OrigenPagoCampamento = "REGULAR" | "BECA_FONDO_ETAPA";
 
 export interface PagoCampamento {
   id: string;
@@ -58,6 +59,8 @@ export interface PagoCampamento {
   motivo_rechazo?: string | null;
   es_efectivo?: boolean;
   recibido_por?: string | null;
+  origen_tipo?: OrigenPagoCampamento;
+  fondo_beca_movimiento_id?: string | null;
 }
 
 export type EstadoPagoParticipante = "PENDIENTE" | "PARCIAL" | "PAGADO";
@@ -68,6 +71,10 @@ export interface InscriptoConPagos extends InscriptoCampamento {
   saldoRestante: number;
   estadoPago: EstadoPagoParticipante;
   devolucion?: DevolucionCampamento | null;
+  /** Total aprobado cubierto con becas del fondo de etapa (retorna al fondo si hay BAJA). */
+  montoBecaAprobado?: number;
+  /** Total aprobado con dinero propio (genera devolución si hay BAJA). */
+  montoReembolsable?: number;
 }
 
 export interface PagoPendienteRevision extends PagoCampamento {
@@ -95,6 +102,8 @@ export interface MetricasEtapa {
   pagosPendientesCount: number;
   pagosRechazadosCount: number;
   devolucionesPendientesCount: number;
+  /** Saldo disponible (solo lectura) en el fondo de donaciones/becas de esta etapa. */
+  saldoFondoEtapa?: number;
 }
 
 // ─── Tipos para el Panel General de Campamentos (/campamento/admin-general) ───
@@ -424,6 +433,85 @@ export interface SolicitudPagoSaldoAdmin {
   deudaActualCampamento: number;
   saldoDisponibleActual: number;
   saldoSuficienteAhora: boolean;
+}
+
+// ─── Fondo de Donaciones / Becas por Etapa (Migración 10) ────────────────────
+
+export type TipoMovimientoFondoEtapa = "INGRESO" | "EGRESO";
+export type CategoriaMovimientoFondoEtapa =
+  | "DONACION_MANUAL"
+  | "EXCEDENTE_PAGO"
+  | "ASIGNACION_BECA"
+  | "REVERSION_BECA"
+  | "REINTEGRO_BAJA"
+  | "TRANSFERENCIA_ENTRADA"
+  | "TRANSFERENCIA_SALIDA";
+
+export interface FondoEtapaCatalogo {
+  etapa: string;
+  nombre_etapa: string;
+  destino: string;
+  created_at: string;
+}
+
+export interface MovimientoFondoEtapa {
+  id: string;
+  created_at: string;
+  etapa: string;
+  tipo: TipoMovimientoFondoEtapa;
+  categoria: CategoriaMovimientoFondoEtapa;
+  monto: number;
+  concepto: string;
+  responsable: string;
+  donante_privado: string | null;
+  nota_interna: string | null;
+  comprobante_url: string | null;
+  comprobante_sha256: string | null;
+  inscripto_id: string | null;
+  pago_origen_id: string | null;
+  etapa_contraparte: string | null;
+  transferencia_grupo_id: string | null;
+  reversion_de_id: string | null;
+  idempotency_key: string;
+  metadata?: Record<string, unknown>;
+  /** Campos enriquecidos solo para Admin General. */
+  inscriptoNombreCompleto?: string | null;
+  inscriptoDni?: string | null;
+  inscriptoEstado?: EstadoInscripcion | null;
+  yaRevertido?: boolean;
+  tieneComprobanteConsultable?: boolean;
+}
+
+export interface ResumenFondoEtapa {
+  etapa: string;
+  nombreEtapa: string;
+  destino: string;
+  saldoDisponible: number;
+  totalIngresos: number;
+  totalEgresos: number;
+  cantidadMovimientos: number;
+}
+
+export interface PagoPendienteConExcedenteAdmin {
+  pagoId: string;
+  created_at: string;
+  inscriptoId: string;
+  inscriptoApellido: string;
+  inscriptoNombre: string;
+  inscriptoDni: string;
+  etapa: string;
+  etapaNum: string;
+  destino: string;
+  tarifa: number;
+  totalAprobadoActual: number;
+  deudaActual: number;
+  montoPago: number;
+  montoAplicableCampamento: number;
+  montoExcedenteFondo: number;
+  esEfectivo: boolean;
+  recibidoPor: string | null;
+  tieneComprobante: boolean;
+  observaciones: string | null;
 }
 
 

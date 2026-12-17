@@ -28,6 +28,7 @@ import {
   confirmarSubidaPagoFamilia,
   cancelarSubidaPagoFamilia,
   consultarDisponibilidadSaldoCampamento,
+  consultarResumenBecaCampamento,
   solicitarPagoSoloSaldoFamilia,
   prepararSolicitudPagoSaldoConComplemento,
   confirmarSolicitudPagoSaldoConComplemento,
@@ -125,6 +126,7 @@ export default function FamiliaPagosForm() {
   // Estado de Saldo a Favor (consultado únicamente tras confirmar al participante con pagoToken)
   const [disponibilidadSaldo, setDisponibilidadSaldo] =
     useState<DisponibilidadSaldoCampamentoDTO | null>(null);
+  const [montoBecaFondoEtapa, setMontoBecaFondoEtapa] = useState<number>(0);
   const [cargandoSaldo, setCargandoSaldo] = useState(false);
   const [usarSaldoFavor, setUsarSaldoFavor] = useState(false);
   const [montoSaldoAplicar, setMontoSaldoAplicar] = useState<string>("");
@@ -167,6 +169,7 @@ export default function FamiliaPagosForm() {
     setInscriptoPrincipal(null);
     setConfirmadoPrincipal(false);
     setDisponibilidadSaldo(null);
+    setMontoBecaFondoEtapa(0);
     setUsarSaldoFavor(false);
     setMontoSaldoAplicar("");
     setIncluirComplementoSaldo(true);
@@ -201,9 +204,24 @@ export default function FamiliaPagosForm() {
     setConfirmadoPrincipal(true);
     setErrorEnvio(null);
     setDisponibilidadSaldo(null);
+    setMontoBecaFondoEtapa(0);
     setUsarSaldoFavor(false);
     setMontoSaldoAplicar("");
     setIncluirComplementoSaldo(true);
+
+    // Consultar resumen de Beca / Fondo de etapa incluso si saldoPendiente === 0 (beca 100%)
+    consultarResumenBecaCampamento({
+      dni: inscriptoPrincipal.dni,
+      pagoToken: inscriptoPrincipal.pagoToken,
+    })
+      .then((res) => {
+        if (res.ok && typeof res.montoBecaFondoEtapa === "number" && res.montoBecaFondoEtapa > 0) {
+          setMontoBecaFondoEtapa(res.montoBecaFondoEtapa);
+        }
+      })
+      .catch(() => {
+        // Si falla la consulta de beca, no bloquea el flujo normal de pagos
+      });
 
     if (inscriptoPrincipal.saldoPendiente <= 0) {
       return;
@@ -1264,6 +1282,7 @@ export default function FamiliaPagosForm() {
                 onClick={() => {
                   setConfirmadoPrincipal(false);
                   setDisponibilidadSaldo(null);
+                  setMontoBecaFondoEtapa(0);
                   setUsarSaldoFavor(false);
                   setMontoSaldoAplicar("");
                   setIncluirComplementoSaldo(true);
@@ -1275,6 +1294,15 @@ export default function FamiliaPagosForm() {
             </div>
 
             {inscriptoPrincipal && renderAvisosParticipante(inscriptoPrincipal)}
+
+            {montoBecaFondoEtapa > 0 && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs text-indigo-950 shadow-2xs">
+                <span className="font-bold text-indigo-900">🤝 Beca / Fondo de etapa</span>
+                <span className="font-black text-indigo-900">
+                  -{formatPrecio(montoBecaFondoEtapa)} descontado
+                </span>
+              </div>
+            )}
 
             {disponibilidadSaldo && disponibilidadSaldo.solicitudesPendientes.length > 0 && (
               <div className="flex items-start gap-2.5 rounded-xl border border-emerald-300 bg-emerald-50 p-3.5 text-xs text-emerald-950 shadow-2xs">

@@ -3386,6 +3386,81 @@ export async function consultarDisponibilidadSaldoCampamento(input: {
 }
 
 /**
+ * Consulta únicamente el total agregado cubierto por `Beca / Fondo de etapa`
+ * tras confirmar al participante con su `pagoToken` HMAC válido.
+ *
+ * Privacidad:
+ * - Preserva intacta la allowlist de 12 claves de `buscarInscriptoPorDni` (ADR-20).
+ * - Nunca consulta `fondos_etapa_movimientos` ni expone donantes, notas internas,
+ *   observaciones ni UUIDs internos.
+ */
+export async function consultarResumenBecaCampamento(input: {
+  dni: string;
+  pagoToken: string;
+}): Promise<{
+  ok: boolean;
+  error?: string;
+  montoBecaFondoEtapa?: number;
+  etiqueta?: "Beca / Fondo de etapa";
+}> {
+  const dni = normalizarDniEstricto(input?.dni);
+  if (!dni) {
+    return { ok: false, error: "DNI inválido." };
+  }
+
+  const tokenPayload = verifyFamiliaPagoToken(input?.pagoToken, dni);
+  if (!tokenPayload) {
+    return {
+      ok: false,
+      error: "La sesión de consulta expiró o no es válida. Buscá el DNI nuevamente.",
+    };
+  }
+
+  const supabase = createCampamentoClient();
+
+  const { data: inscripto, error: insError } = await supabase
+    .from("inscriptos")
+    .select("id, estado_inscripcion")
+    .eq("dni", dni)
+    .maybeSingle();
+
+  if (insError || !inscripto || typeof inscripto.id !== "string") {
+    return { ok: false, error: "No encontramos una inscripción para el DNI indicado." };
+  }
+
+  if (inscripto.estado_inscripcion === "BAJA") {
+    return { ok: true, montoBecaFondoEtapa: 0, etiqueta: "Beca / Fondo de etapa" };
+  }
+
+  const { data: pagosBeca, error: pagosError } = await supabase
+    .from("pagos")
+    .select("monto, estado, origen_tipo")
+    .eq("inscripto_id", inscripto.id)
+    .eq("estado", "APROBADO")
+    .eq("origen_tipo", "BECA_FONDO_ETAPA");
+
+  if (pagosError) {
+    const code = String((pagosError as { code?: string }).code || "").toUpperCase();
+    // Degradación segura pre-M10 (columna origen_tipo aún no creada)
+    if (code === "42703" || code === "PGRST204") {
+      return { ok: true, montoBecaFondoEtapa: 0, etiqueta: "Beca / Fondo de etapa" };
+    }
+    return { ok: false, error: "No se pudo consultar el resumen de becas." };
+  }
+
+  const montoBecaFondoEtapa = (Array.isArray(pagosBeca) ? pagosBeca : []).reduce(
+    (acc, p) => acc + (Number(p.monto) || 0),
+    0,
+  );
+
+  return {
+    ok: true,
+    montoBecaFondoEtapa,
+    etiqueta: "Beca / Fondo de etapa",
+  };
+}
+
+/**
  * Crea una solicitud PENDIENTE de aplicación de saldo a favor SIN complemento
  * (cubre total o parcialmente usando únicamente saldo, sin exigir comprobante).
  * NUNCA debita el saldo: queda en estado PENDIENTE hasta aprobación administrativa.

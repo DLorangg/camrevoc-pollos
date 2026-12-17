@@ -26,9 +26,30 @@ export function esPagoAprobado(pago: Pick<PagoCampamento, "estado">): boolean {
   return pago.estado === "APROBADO" || !pago.estado;
 }
 
+export function esPagoBeca(
+  pago: Pick<PagoCampamento, "origen_tipo" | "fondo_beca_movimiento_id">,
+): boolean {
+  return (
+    pago.origen_tipo === "BECA_FONDO_ETAPA" ||
+    Boolean(pago.fondo_beca_movimiento_id)
+  );
+}
+
 export function calcularTotalAprobadoParticipante(pagos: PagoCampamento[]): number {
   return pagos
     .filter(esPagoAprobado)
+    .reduce((sum, p) => sum + (Number(p.monto) || 0), 0);
+}
+
+export function calcularTotalBecaParticipante(pagos: PagoCampamento[]): number {
+  return pagos
+    .filter((p) => esPagoAprobado(p) && esPagoBeca(p))
+    .reduce((sum, p) => sum + (Number(p.monto) || 0), 0);
+}
+
+export function calcularTotalReembolsableParticipante(pagos: PagoCampamento[]): number {
+  return pagos
+    .filter((p) => esPagoAprobado(p) && !esPagoBeca(p))
     .reduce((sum, p) => sum + (Number(p.monto) || 0), 0);
 }
 

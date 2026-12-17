@@ -8,6 +8,8 @@ import {
   calcularEstadoPagoParticipante,
   calcularResumenContableSeparado,
   calcularTotalAprobadoParticipante,
+  calcularTotalBecaParticipante,
+  calcularTotalReembolsableParticipante,
   esInscriptoDadoDeBaja,
 } from "@/lib/campamento/contabilidad";
 import type {
@@ -35,6 +37,7 @@ function crearMetricasVacias(): MetricasEtapa {
     pagosPendientesCount: 0,
     pagosRechazadosCount: 0,
     devolucionesPendientesCount: 0,
+    saldoFondoEtapa: 0,
   };
 }
 
@@ -254,8 +257,8 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
     inscriptosMap.set(ins.id, ins);
   }
 
-  // Traer pagos y devoluciones asociados a estos inscriptos en paralelo
-  const [pagosRes, devolucionesRes] = await Promise.all([
+  // Traer pagos, devoluciones y saldo disponible (solo lectura) del fondo de la etapa en paralelo
+  const [pagosRes, devolucionesRes, fondoMovsRes] = await Promise.all([
     supabase
       .from("pagos")
       .select("*")
@@ -266,6 +269,10 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       .select("*")
       .in("inscripto_id", inscriptoIds)
       .order("created_at", { ascending: false }),
+    supabase
+      .from("fondos_etapa_movimientos")
+      .select("tipo, monto")
+      .eq("etapa", sessionEtapaNum),
   ]);
 
   if (pagosRes.error) {
@@ -274,6 +281,15 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
   if (devolucionesRes.error) {
     console.warn("[getInscriptosEtapa] Advertencia al obtener devoluciones de la etapa.");
   }
+
+  // Saldo disponible del fondo colectivo de esta etapa (estrictamente numérico, cero datos privados)
+  const saldoFondoEtapa =
+    !fondoMovsRes.error && Array.isArray(fondoMovsRes.data)
+      ? fondoMovsRes.data.reduce(
+          (acc, m) => acc + (m.tipo === "INGRESO" ? Number(m.monto) || 0 : -(Number(m.monto) || 0)),
+          0,
+        )
+      : 0;
 
   const pagosList = (pagosRes.data || []) as PagoCampamento[];
   const devolucionesList = (devolucionesRes.data || []) as DevolucionCampamento[];
@@ -328,6 +344,8 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
   const todosConPagos: InscriptoConPagos[] = inscriptosList.map((inscripto) => {
     const pagos = pagosPorInscripto.get(inscripto.id) || [];
     const pagadoAprobado = calcularTotalAprobadoParticipante(pagos);
+    const montoBecaAprobado = calcularTotalBecaParticipante(pagos);
+    const montoReembolsable = calcularTotalReembolsableParticipante(pagos);
     const tarifa = inscripto.tarifa || etapaConfig?.tarifa || 0;
     const saldo = Math.max(0, tarifa - pagadoAprobado);
     const estadoPago = calcularEstadoPagoParticipante(pagadoAprobado, tarifa);
@@ -340,6 +358,8 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       saldoRestante: saldo,
       estadoPago,
       devolucion: devolucionPorInscripto.get(inscripto.id) || null,
+      montoBecaAprobado,
+      montoReembolsable,
     };
   });
 
@@ -367,6 +387,7 @@ export async function getInscriptosEtapa(etapaParam: string): Promise<{
       pagosPendientesCount: pagosPendientes.length,
       pagosRechazadosCount: pagosRechazados.length,
       devolucionesPendientesCount: resumen.devolucionesPendientesCount,
+      saldoFondoEtapa,
     },
     etapaConfig,
   };
@@ -607,6 +628,12 @@ export async function actualizarPagoCampamento(
         error: "Este pago corresponde a una solicitud de saldo a favor y no puede editarse desde coordinación.",
       };
     }
+    if (row?.error_code === "PAGO_LINKED_TO_BECA_FONDO") {
+      return {
+        ok: false,
+        error: "Este pago corresponde a una beca del fondo de etapa y solo se gestiona desde Tesorería (Admin General).",
+      };
+    }
     if (row?.error_code === "INSCRIPTO_BAJA") {
       return {
         ok: false,
@@ -706,6 +733,12 @@ export async function aprobarPagoCampamento(
         error: "Este pago pertenece a una solicitud de saldo a favor y se gestiona desde Admin General.",
       };
     }
+    if (row?.error_code === "PAGO_LINKED_TO_BECA_FONDO") {
+      return {
+        ok: false,
+        error: "Este pago pertenece a una beca del fondo de etapa y se gestiona desde Tesorería (Admin General).",
+      };
+    }
     if (row?.error_code === "ALREADY_APPROVED") {
       return { ok: false, error: "Este pago ya fue aprobado anteriormente." };
     }
@@ -713,7 +746,7 @@ export async function aprobarPagoCampamento(
       return {
         ok: false,
         error:
-          "El importe supera la deuda restante del campamento. Verificá si ya se aprobó otro pago o saldo a favor.",
+          "El importe supera la deuda restante del campamento. Si incluye un excedente/donación para el fondo de etapa, debe aprobarlo y desglosarlo Tesorería (Admin General).",
       };
     }
     return { ok: false, error: "No se pudo aprobar el pago solicitado." };
@@ -781,6 +814,12 @@ export async function observarPagoCampamento(
         error: "Este pago pertenece a una solicitud de saldo a favor y se gestiona desde Admin General.",
       };
     }
+    if (row?.error_code === "PAGO_LINKED_TO_BECA_FONDO") {
+      return {
+        ok: false,
+        error: "Este pago pertenece a una beca del fondo de etapa y se gestiona desde Tesorería (Admin General).",
+      };
+    }
     if (row?.error_code === "INSCRIPTO_BAJA") {
       return {
         ok: false,
@@ -811,6 +850,7 @@ export async function darDeBajaInscriptoEtapa(
   error?: string;
   devolucionId?: string | null;
   montoDevolucion?: number;
+  montoBecaReintegrado?: number;
 }> {
   const session = await getCampaSession();
   const etapaAutorizada = session ? validarEtapaParam(session.etapaNum) : null;
@@ -879,6 +919,7 @@ export async function darDeBajaInscriptoEtapa(
     ok: true,
     devolucionId: row.devolucion_id || null,
     montoDevolucion: Number(row.monto_devolucion) || 0,
+    montoBecaReintegrado: Number(row.monto_beca_reintegrado) || 0,
   };
 }
 

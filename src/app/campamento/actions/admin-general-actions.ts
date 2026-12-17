@@ -9,6 +9,8 @@ import {
   calcularEstadoPagoParticipante,
   calcularResumenContableSeparado,
   calcularTotalAprobadoParticipante,
+  calcularTotalBecaParticipante,
+  calcularTotalReembolsableParticipante,
   esInscriptoDadoDeBaja,
 } from "@/lib/campamento/contabilidad";
 import type {
@@ -156,6 +158,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
     const comprobantesIndex = new Map<string, Map<string, OtroInscriptoComprobante>>();
 
     for (const p of pagosRaw) {
+      if (p.estado === "REVERTIDO") continue;
       const url = p.comprobante_url?.trim();
       if (!url) continue;
 
@@ -196,6 +199,8 @@ export async function obtenerDatosAdminGeneral(): Promise<{
 
       // Pagos aprobados (impactan en recaudación y saldo)
       const totalPagado = calcularTotalAprobadoParticipante(pagos);
+      const montoBecaAprobado = calcularTotalBecaParticipante(pagos);
+      const montoReembolsable = calcularTotalReembolsableParticipante(pagos);
 
       // Pagos pendientes de revisión
       const montoPendienteRevision = pagos
@@ -233,6 +238,7 @@ export async function obtenerDatosAdminGeneral(): Promise<{
       const comprobantesCompartidosDetalle: Record<string, OtroInscriptoComprobante[]> = {};
 
       for (const p of pagos) {
+        if (p.estado === "REVERTIDO") continue;
         const url = p.comprobante_url?.trim();
         if (url && urlsCompartidas.has(url)) {
           tieneComprobanteCompartido = true;
@@ -254,6 +260,8 @@ export async function obtenerDatosAdminGeneral(): Promise<{
         totalPagado,
         saldoRestante,
         estadoPago,
+        montoBecaAprobado,
+        montoReembolsable,
         devolucion: devolucionPorInscripto.get(ins.id) || null,
         montoPendienteRevision,
         ultimoTelefono,

@@ -306,7 +306,7 @@ export default function EtapaDashboard({
       {/* Main Container */}
       <main className="mx-auto max-w-7xl px-4 pt-6 sm:px-6 space-y-6">
         {/* Métricas Header */}
-        <section className="grid grid-cols-2 gap-3 sm:grid-cols-4 sm:gap-4">
+        <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5 sm:gap-4">
           {/* Total Inscriptos */}
           <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
             <div className="flex items-center justify-between text-slate-500">
@@ -362,6 +362,20 @@ export default function EtapaDashboard({
                 style={{ width: `${Math.min(100, metricas.porcentajeCobranza)}%` }}
               />
             </div>
+          </div>
+
+          {/* Fondo de Becas de la Etapa (solo lectura) */}
+          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/60 p-4 shadow-2xs col-span-2 sm:col-span-1">
+            <div className="flex items-center justify-between text-indigo-800">
+              <span className="text-xs font-bold uppercase tracking-wider">Fondo Becas</span>
+              <HeartHandshake className="h-4 w-4 text-indigo-600" />
+            </div>
+            <p className="mt-2 text-2xl font-black text-indigo-950 sm:text-3xl">
+              {formatPrecio(metricas.saldoFondoEtapa || 0)}
+            </p>
+            <p className="text-[11px] text-indigo-700 font-medium">
+              Disponible en etapa · Solo lectura
+            </p>
           </div>
         </section>
 
