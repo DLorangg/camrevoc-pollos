@@ -18,6 +18,7 @@ const ALLOWED_URL_PATH_PREFIXES = [
 ] as const;
 
 const VALID_ROOT_SEGMENT_REGEX = /^(?:familias|[1-7])$/;
+const VALID_FONDO_ETAPA_ROOT_SEGMENT_REGEX = /^(?:fondos-etapa|familias|[1-7])$/;
 const CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/;
 const ENCODED_FORBIDDEN_REGEX = /%(?:00|2f|5c)/i;
 const RAW_TRAVERSAL_REGEX = /(?:^|[/\\])(?:\.\.|%2e%2e|\.%2e|%2e\.)(?:$|[/\\])/i;
@@ -37,7 +38,11 @@ function normalizarOrigenEsperado(expectedSupabaseUrl: unknown): string | null {
   }
 }
 
-function validarYNormalizarSegmentos(rawRelativePath: string, decodeUri: boolean): string | null {
+function validarYNormalizarSegmentos(
+  rawRelativePath: string,
+  decodeUri: boolean,
+  allowedRootRegex: RegExp = VALID_ROOT_SEGMENT_REGEX,
+): string | null {
   if (!rawRelativePath || rawRelativePath.length > MAX_COMPROBANTE_PATH_LENGTH) {
     return null;
   }
@@ -91,7 +96,7 @@ function validarYNormalizarSegmentos(rawRelativePath: string, decodeUri: boolean
   }
 
   const rootSegment = normalizedSegments[0];
-  if (!VALID_ROOT_SEGMENT_REGEX.test(rootSegment)) {
+  if (!allowedRootRegex.test(rootSegment)) {
     return null;
   }
 
@@ -124,9 +129,10 @@ function validarYNormalizarSegmentos(rawRelativePath: string, decodeUri: boolean
  * - Query strings, fragmentos, traversal (`..`), caracteres de control, null bytes
  *   o prefijos fuera de `familias/` o `[1-7]/`.
  */
-export function extraerPathComprobanteCampamento(
+function extraerPathConRootRegex(
   rawRef: unknown,
-  expectedSupabaseUrl?: string | null,
+  expectedSupabaseUrl: string | null | undefined,
+  allowedRootRegex: RegExp,
 ): string | null {
   if (typeof rawRef !== "string") return null;
   const trimmed = rawRef.trim();
@@ -166,7 +172,7 @@ export function extraerPathComprobanteCampamento(
     }
 
     const encodedRelativePath = parsed.pathname.slice(matchedPrefix.length);
-    return validarYNormalizarSegmentos(encodedRelativePath, true);
+    return validarYNormalizarSegmentos(encodedRelativePath, true, allowedRootRegex);
   }
 
   // Caso 2: Path relativo almacenado sin origen
@@ -174,7 +180,30 @@ export function extraerPathComprobanteCampamento(
     return null;
   }
 
-  return validarYNormalizarSegmentos(trimmed, false);
+  return validarYNormalizarSegmentos(trimmed, false, allowedRootRegex);
+}
+
+export function extraerPathComprobanteCampamento(
+  rawRef: unknown,
+  expectedSupabaseUrl?: string | null,
+): string | null {
+  return extraerPathConRootRegex(rawRef, expectedSupabaseUrl, VALID_ROOT_SEGMENT_REGEX);
+}
+
+/**
+ * Validador exclusivo para Admin General / Tesorería al consultar comprobantes de
+ * movimientos del Fondo de Donaciones / Becas por Etapa.
+ *
+ * Habilita el prefijo aislado `fondos-etapa/` (donaciones manuales privadas) además
+ * de `familias/` y `[1-7]/` (para resolver comprobantes heredados de `pago_origen_id`),
+ * manteniendo `extraerPathComprobanteCampamento` estrictamente cerrado para coordinación
+ * y galerías privadas.
+ */
+export function extraerPathComprobanteFondoEtapa(
+  rawRef: unknown,
+  expectedSupabaseUrl?: string | null,
+): string | null {
+  return extraerPathConRootRegex(rawRef, expectedSupabaseUrl, VALID_FONDO_ETAPA_ROOT_SEGMENT_REGEX);
 }
 
 /**

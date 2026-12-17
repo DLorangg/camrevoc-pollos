@@ -216,7 +216,11 @@ export default function GestionPagosModal({
                           )}
 
                           {/* Badge de Medio de Pago */}
-                          {pago.observaciones?.startsWith("[Saldo a favor") ? (
+                          {pago.origen_tipo === "BECA_FONDO_ETAPA" || pago.fondo_beca_movimiento_id ? (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-800 uppercase tracking-wider border border-indigo-200">
+                              🤝 Beca / Fondo de etapa
+                            </span>
+                          ) : pago.observaciones?.startsWith("[Saldo a favor") ? (
                             <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-800 uppercase tracking-wider border border-emerald-200">
                               💳 Saldo a favor
                             </span>

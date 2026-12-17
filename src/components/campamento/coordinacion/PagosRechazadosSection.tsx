@@ -29,9 +29,11 @@ export default function PagosRechazadosSection({
   const [procesandoId, setProcesandoId] = useState<string | null>(null);
   const [pagoAprobando, setPagoAprobando] = useState<PagoRechazadoRevision | null>(null);
   const [observacionAprobacion, setObservacionAprobacion] = useState("");
+  const [errorAprobacion, setErrorAprobacion] = useState<string | null>(null);
   const [isPending, startTransition] = useTransition();
 
   const handleReconsiderarClick = (pago: PagoRechazadoRevision) => {
+    setErrorAprobacion(null);
     setPagoAprobando(pago);
     setObservacionAprobacion(pago.observaciones || "");
   };
@@ -39,15 +41,21 @@ export default function PagosRechazadosSection({
   const handleConfirmarAprobacion = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pagoAprobando) return;
+    setErrorAprobacion(null);
 
     setProcesandoId(pagoAprobando.id);
     startTransition(async () => {
-      await aprobarPagoCampamento(pagoAprobando.id, etapaNum, {
+      const res = await aprobarPagoCampamento(pagoAprobando.id, etapaNum, {
         observaciones: observacionAprobacion.trim() || undefined,
       });
       setProcesandoId(null);
-      setPagoAprobando(null);
-      setObservacionAprobacion("");
+      if (res.ok) {
+        setPagoAprobando(null);
+        setObservacionAprobacion("");
+        setErrorAprobacion(null);
+      } else {
+        setErrorAprobacion(res.error || "No se pudo aprobar el pago solicitado.");
+      }
     });
   };
 
@@ -289,6 +297,15 @@ export default function PagosRechazadosSection({
                   Podés dejarla vacía o indicar la aclaración por la que se reconsidera.
                 </p>
               </div>
+
+              {errorAprobacion && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs font-semibold text-rose-800"
+                >
+                  {errorAprobacion}
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-1">
                 <button

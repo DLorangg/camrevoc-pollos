@@ -21,11 +21,15 @@ import {
   Images,
   UserMinus,
   Wallet,
+  HeartHandshake,
 } from "lucide-react";
 import type {
   GaleriaAdminResumen,
   InscriptoAdminGeneral,
   MetricasAdminGeneral,
+  MovimientoFondoEtapa,
+  PagoPendienteConExcedenteAdmin,
+  ResumenFondoEtapa,
   ResumenSaldoPersona,
   SolicitudPagoSaldoAdmin,
   TipoErrorCargaSaldos,
@@ -38,6 +42,7 @@ import GenerarGaleriaModal from "./GenerarGaleriaModal";
 import GaleriasPrivadasSection from "./GaleriasPrivadasSection";
 import SaldosFavorSection from "./SaldosFavorSection";
 import SolicitudesPagoSaldoSection from "./SolicitudesPagoSaldoSection";
+import FondosEtapaSection from "./FondosEtapaSection";
 import { normalizarEtapa } from "@/config/campamento-coordinadores";
 import {
   FILTRO_ROL_TODOS,
@@ -67,9 +72,22 @@ interface AdminGeneralDashboardProps {
   solicitudesSaldoMigracionPendiente?: boolean;
   solicitudesSaldoError?: string | null;
   solicitudesSaldoErrorTipo?: TipoErrorCargaSaldos | null;
+  fondosResumenesPorEtapa?: ResumenFondoEtapa[];
+  fondosMovimientos?: MovimientoFondoEtapa[];
+  fondosPagosConExcedente?: PagoPendienteConExcedenteAdmin[];
+  fondosSaldoTotalGlobal?: number;
+  fondosMigracionPendiente?: boolean;
+  fondosError?: string | null;
+  fondosErrorTipo?: TipoErrorCargaSaldos | null;
 }
 
-type TabAdminGeneral = "NOMINA" | "GALERIAS" | "BAJAS" | "SALDOS" | "SOLICITUDES_SALDO";
+type TabAdminGeneral =
+  | "NOMINA"
+  | "GALERIAS"
+  | "BAJAS"
+  | "SALDOS"
+  | "SOLICITUDES_SALDO"
+  | "FONDOS_ETAPA";
 
 type FiltroDestino = "TODOS" | "Junín" | "Regina";
 type ExportColumn =
@@ -149,6 +167,13 @@ export default function AdminGeneralDashboard({
   solicitudesSaldoMigracionPendiente = false,
   solicitudesSaldoError = null,
   solicitudesSaldoErrorTipo = null,
+  fondosResumenesPorEtapa = [],
+  fondosMovimientos = [],
+  fondosPagosConExcedente = [],
+  fondosSaldoTotalGlobal = 0,
+  fondosMigracionPendiente = false,
+  fondosError = null,
+  fondosErrorTipo = null,
 }: AdminGeneralDashboardProps) {
   const solicitudesSaldoPendientesCount = useMemo(
     () => solicitudesSaldo.filter((s) => s.estado === "PENDIENTE").length,
@@ -783,6 +808,29 @@ export default function AdminGeneralDashboard({
               </span>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setTabActual("FONDOS_ETAPA")}
+            className={`flex items-center gap-2 rounded-xl px-4 py-2 text-xs sm:text-sm font-bold transition-all cursor-pointer ${
+              tabActual === "FONDOS_ETAPA"
+                ? "bg-indigo-700 text-white shadow-2xs"
+                : "bg-white text-slate-600 hover:bg-slate-100 border border-slate-200"
+            }`}
+          >
+            <HeartHandshake className="h-4 w-4" />
+            <span>Fondos y Becas</span>
+            {fondosSaldoTotalGlobal > 0 && (
+              <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-[11px] font-black text-indigo-900">
+                {formatPrecio(fondosSaldoTotalGlobal)}
+              </span>
+            )}
+            {fondosPagosConExcedente.length > 0 && (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-black text-amber-900">
+                {fondosPagosConExcedente.length} exc.
+              </span>
+            )}
+          </button>
         </div>
 
         {tabActual === "GALERIAS" ? (
@@ -801,6 +849,17 @@ export default function AdminGeneralDashboard({
             migracionPendiente={solicitudesSaldoMigracionPendiente}
             errorCarga={solicitudesSaldoError}
             errorTipo={solicitudesSaldoErrorTipo}
+          />
+        ) : tabActual === "FONDOS_ETAPA" ? (
+          <FondosEtapaSection
+            resumenesPorEtapa={fondosResumenesPorEtapa}
+            movimientos={fondosMovimientos}
+            pagosPendientesConExcedente={fondosPagosConExcedente}
+            saldoDisponibleTotalGlobal={fondosSaldoTotalGlobal}
+            inscriptosActivos={inscriptos}
+            migracionPendiente={fondosMigracionPendiente}
+            errorCarga={fondosError}
+            errorTipo={fondosErrorTipo}
           />
         ) : tabActual === "BAJAS" ? (
           <section className="space-y-4">

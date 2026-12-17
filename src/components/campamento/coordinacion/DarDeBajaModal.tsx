@@ -5,6 +5,10 @@ import { useRouter } from "next/navigation";
 import { X, AlertTriangle, Loader2, CheckCircle2, UserMinus } from "lucide-react";
 import type { InscriptoConPagos, MedioDevolucion } from "@/types/campamento";
 import { darDeBajaInscriptoEtapa } from "@/app/campamento/actions/coordinacion-pagos";
+import {
+  calcularTotalBecaParticipante,
+  calcularTotalReembolsableParticipante,
+} from "@/lib/campamento/contabilidad";
 import { formatPrecio } from "@/config/campamento";
 
 interface DarDeBajaModalProps {
@@ -28,7 +32,16 @@ export default function DarDeBajaModal({
 
   if (!inscripto) return null;
 
-  const tienePagosAprobados = inscripto.totalPagado > 0;
+  const montoBeca =
+    typeof inscripto.montoBecaAprobado === "number"
+      ? inscripto.montoBecaAprobado
+      : calcularTotalBecaParticipante(inscripto.pagos);
+  const montoReembolsable =
+    typeof inscripto.montoReembolsable === "number"
+      ? inscripto.montoReembolsable
+      : calcularTotalReembolsableParticipante(inscripto.pagos);
+  const tienePagosReembolsables = montoReembolsable > 0;
+  const tieneBecaAplicada = montoBeca > 0;
   const pagosPendientesRevision = inscripto.pagos.filter((p) => p.estado === "PENDIENTE");
   const montoPendienteRevision = pagosPendientesRevision.reduce(
     (sum, p) => sum + (Number(p.monto) || 0),
@@ -100,14 +113,14 @@ export default function DarDeBajaModal({
 
         {/* Body */}
         <form onSubmit={handleConfirmarBaja} className="overflow-y-auto p-5 sm:px-6 space-y-4">
-          {tienePagosAprobados ? (
+          {tienePagosReembolsables ? (
             <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 space-y-2 text-xs text-amber-950">
               <div className="flex items-center gap-2 font-extrabold text-amber-900">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
-                <span>Este participante tiene dinero cobrado registrado</span>
+                <span>Este participante tiene dinero propio cobrado registrado</span>
               </div>
               <p className="text-sm font-black text-amber-900">
-                Total abonado aprobado: {formatPrecio(inscripto.totalPagado)}
+                Dinero propio reembolsable: {formatPrecio(montoReembolsable)}
               </p>
               <ul className="list-disc pl-4 space-y-1 text-amber-900/90">
                 <li>
@@ -118,7 +131,7 @@ export default function DarDeBajaModal({
                 </li>
                 <li>
                   Se registrará una <strong>devolución pendiente</strong> por{" "}
-                  <strong>{formatPrecio(inscripto.totalPagado)}</strong> hasta que confirmes la
+                  <strong>{formatPrecio(montoReembolsable)}</strong> hasta que confirmes la
                   entrega del dinero desde la pestaña <em>Bajas y devoluciones</em>.
                 </li>
               </ul>
@@ -126,12 +139,25 @@ export default function DarDeBajaModal({
           ) : (
             <div className="rounded-2xl border border-slate-200 bg-slate-50 p-4 space-y-1.5 text-xs text-slate-700">
               <p className="font-bold text-slate-900">
-                Este participante no tiene pagos aprobados registrados ($0).
+                Este participante no tiene dinero propio reembolsable ($0).
               </p>
               <p>
                 Al confirmar la baja administrativa, dejará de contabilizarse como inscripto activo
-                sin generar movimientos contables. Se conservará el registro de la baja para
-                auditoría.
+                sin generar devolución en efectivo a la familia. Se conservará el registro de la baja
+                para auditoría.
+              </p>
+            </div>
+          )}
+
+          {tieneBecaAplicada && (
+            <div className="rounded-2xl border border-indigo-200 bg-indigo-50/70 p-4 space-y-1.5 text-xs text-indigo-950">
+              <p className="font-extrabold text-indigo-900">
+                🤝 Beca / Fondo de etapa aplicada: {formatPrecio(montoBeca)}
+              </p>
+              <p className="text-indigo-900/90">
+                Este monto <strong>no genera devolución en efectivo a la familia</strong>: al
+                confirmar la baja, retornará automáticamente al fondo de becas de su etapa de origen
+                y el pago de beca quedará marcado como <code>REVERTIDO</code>.
               </p>
             </div>
           )}
@@ -144,7 +170,7 @@ export default function DarDeBajaModal({
             </div>
           )}
 
-          {tienePagosAprobados && (
+          {tienePagosReembolsables && (
             <div>
               <label
                 htmlFor="medio-devolucion-select"

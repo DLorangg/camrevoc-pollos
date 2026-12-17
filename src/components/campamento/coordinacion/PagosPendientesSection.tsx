@@ -33,12 +33,15 @@ export default function PagosPendientesSection({
   const [procesandoId, setProcesandoId] = useState<string | null>(null);
   const [pagoAprobando, setPagoAprobando] = useState<PagoPendienteRevision | null>(null);
   const [observacionAprobacion, setObservacionAprobacion] = useState("");
+  const [errorAprobacion, setErrorAprobacion] = useState<string | null>(null);
   const [pagoRechazando, setPagoRechazando] = useState<PagoPendienteRevision | null>(null);
+  const [errorRechazo, setErrorRechazo] = useState<string | null>(null);
   const [pagoEditando, setPagoEditando] = useState<PagoPendienteRevision | null>(null);
   const [motivoRechazo, setMotivoRechazo] = useState("");
   const [isPending, startTransition] = useTransition();
 
   const handleAprobarClick = (pago: PagoPendienteRevision) => {
+    setErrorAprobacion(null);
     setPagoAprobando(pago);
     setObservacionAprobacion(pago.observaciones || "");
   };
@@ -46,28 +49,40 @@ export default function PagosPendientesSection({
   const handleConfirmarAprobacion = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pagoAprobando) return;
+    setErrorAprobacion(null);
 
     setProcesandoId(pagoAprobando.id);
     startTransition(async () => {
-      await aprobarPagoCampamento(pagoAprobando.id, etapaNum, {
+      const res = await aprobarPagoCampamento(pagoAprobando.id, etapaNum, {
         observaciones: observacionAprobacion.trim() || undefined,
       });
       setProcesandoId(null);
-      setPagoAprobando(null);
-      setObservacionAprobacion("");
+      if (res.ok) {
+        setPagoAprobando(null);
+        setObservacionAprobacion("");
+        setErrorAprobacion(null);
+      } else {
+        setErrorAprobacion(res.error || "No se pudo aprobar el pago solicitado.");
+      }
     });
   };
 
   const handleRechazar = (e: React.FormEvent) => {
     e.preventDefault();
     if (!pagoRechazando) return;
+    setErrorRechazo(null);
 
     setProcesandoId(pagoRechazando.id);
     startTransition(async () => {
-      await observarPagoCampamento(pagoRechazando.id, motivoRechazo, etapaNum);
+      const res = await observarPagoCampamento(pagoRechazando.id, motivoRechazo, etapaNum);
       setProcesandoId(null);
-      setPagoRechazando(null);
-      setMotivoRechazo("");
+      if (res.ok) {
+        setPagoRechazando(null);
+        setMotivoRechazo("");
+        setErrorRechazo(null);
+      } else {
+        setErrorRechazo(res.error || "No se pudo observar o rechazar el pago solicitado.");
+      }
     });
   };
 
@@ -271,6 +286,15 @@ export default function PagosPendientesSection({
                 </p>
               </div>
 
+              {errorAprobacion && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs font-semibold text-rose-800"
+                >
+                  {errorAprobacion}
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-1">
                 <button
                   type="button"
@@ -329,6 +353,15 @@ export default function PagosPendientesSection({
                   className="w-full rounded-xl border border-slate-300 p-2.5 text-xs text-slate-900 shadow-2xs focus:border-rose-400 focus:outline-none focus:ring-2 focus:ring-rose-400/20 resize-none"
                 />
               </div>
+
+              {errorRechazo && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-xs font-semibold text-rose-800"
+                >
+                  {errorRechazo}
+                </div>
+              )}
 
               <div className="flex justify-end gap-2">
                 <button

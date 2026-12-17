@@ -7,6 +7,7 @@ import {
   obtenerSaldosAdminGeneralAction,
   obtenerSolicitudesPagoSaldoAdminGeneralAction,
 } from "@/app/campamento/actions/saldos-actions";
+import { obtenerFondosEtapaAdminGeneralAction } from "@/app/campamento/actions/fondos-etapa-actions";
 import AdminGeneralDashboard from "@/components/campamento/admin-general/AdminGeneralDashboard";
 
 export const dynamic = "force-dynamic";
@@ -24,11 +25,12 @@ export default async function AdminGeneralPage() {
     redirect("/campamento/admin-general/login");
   }
 
-  const [datosRes, galeriasRes, saldosRes, solicitudesSaldoRes] = await Promise.all([
+  const [datosRes, galeriasRes, saldosRes, solicitudesSaldoRes, fondosEtapaRes] = await Promise.all([
     obtenerDatosAdminGeneral(),
     listarGaleriasComprobantesAction(),
     obtenerSaldosAdminGeneralAction(),
     obtenerSolicitudesPagoSaldoAdminGeneralAction(),
+    obtenerFondosEtapaAdminGeneralAction(),
   ]);
 
   const { ok, inscriptos, inscriptosBaja, metricas, error } = datosRes;
@@ -69,6 +71,21 @@ export default async function AdminGeneralPage() {
       solicitudesSaldoErrorTipo={
         !solicitudesSaldoRes.ok ? solicitudesSaldoRes.errorTipo || "INESPERADO" : null
       }
+      fondosResumenesPorEtapa={fondosEtapaRes.ok ? fondosEtapaRes.resumenesPorEtapa : []}
+      fondosMovimientos={fondosEtapaRes.ok ? fondosEtapaRes.movimientos : []}
+      fondosPagosConExcedente={
+        fondosEtapaRes.ok ? fondosEtapaRes.pagosPendientesConExcedente : []
+      }
+      fondosSaldoTotalGlobal={
+        fondosEtapaRes.ok ? fondosEtapaRes.saldoDisponibleTotalGlobal : 0
+      }
+      fondosMigracionPendiente={Boolean(fondosEtapaRes.migracionPendiente)}
+      fondosError={
+        !fondosEtapaRes.ok
+          ? fondosEtapaRes.error || "Error al cargar los fondos de etapa."
+          : null
+      }
+      fondosErrorTipo={!fondosEtapaRes.ok ? fondosEtapaRes.errorTipo || "INESPERADO" : null}
     />
   );
 }

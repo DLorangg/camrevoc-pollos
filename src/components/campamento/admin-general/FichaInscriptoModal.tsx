@@ -294,7 +294,11 @@ export default function FichaInscriptoModal({
 
                           <span className="text-xs text-slate-500 font-medium">
                             ·{" "}
-                            {p.observaciones?.startsWith("[Saldo a favor")
+                            {p.origen_tipo === "BECA_FONDO_ETAPA" || p.fondo_beca_movimiento_id ? (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800 border border-indigo-200">
+                                🤝 Beca / Fondo de etapa
+                              </span>
+                            ) : p.observaciones?.startsWith("[Saldo a favor")
                               ? "💳 Saldo a favor"
                               : p.es_efectivo
                                 ? `💵 Efectivo (Recibió: ${p.recibido_por || "Coordinador"})`

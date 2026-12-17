@@ -5,6 +5,7 @@ import {
   COMPROBANTES_CAMPA_BUCKET,
   COMPROBANTE_SIGNED_URL_TTL_SECONDS,
   extraerPathComprobanteCampamento,
+  extraerPathComprobanteFondoEtapa,
 } from "@/lib/campamento/comprobante-storage";
 import { getCampaSession } from "./coordinacion-auth";
 import { verificarAdminGeneralSession } from "./admin-general-auth";
@@ -255,6 +256,112 @@ export async function obtenerUrlFirmadaComprobanteSolicitudSaldo(
     return await emitirUrlFirmadaDesdeReferencia(supabase, solicitud.comprobante_url);
   } catch (err) {
     console.error("[obtenerUrlFirmadaComprobanteSolicitudSaldo] Error:", err);
+    return {
+      ok: false,
+      error: "Ocurrió un error al solicitar el comprobante.",
+    };
+  }
+}
+
+/**
+ * Emite una URL firmada temporal (120s) para el comprobante privado de un movimiento
+ * del Fondo de Donaciones / Becas por Etapa (EXCLUSIVO Admin General / Tesorería).
+ *
+ * - Para donaciones manuales (`DONACION_MANUAL`): lee `fondos_etapa_movimientos.comprobante_url`
+ *   bajo el prefijo aislado `fondos-etapa/`.
+ * - Para excedentes (`EXCEDENTE_PAGO`): resuelve `comprobante_url` desde `public.pagos`
+ *   usando `pago_origen_id` (sin duplicar la URL en `fondos_etapa_movimientos`).
+ */
+export async function obtenerUrlFirmadaComprobanteFondoEtapa(
+  movimientoIdRaw: string,
+): Promise<ResultadoUrlFirmadaComprobante> {
+  try {
+    const isAdmin = await verificarAdminGeneralSession();
+    if (!isAdmin) {
+      return {
+        ok: false,
+        error: "Sesión administrativa no autorizada. Volvé a iniciar sesión.",
+      };
+    }
+
+    const movimientoId = normalizarPagoId(movimientoIdRaw);
+    if (!movimientoId) {
+      return {
+        ok: false,
+        error: "Identificador de movimiento inválido.",
+      };
+    }
+
+    const supabase = createCampamentoClient();
+
+    const { data: mov, error: movError } = await supabase
+      .from("fondos_etapa_movimientos")
+      .select("id, comprobante_url, pago_origen_id")
+      .eq("id", movimientoId)
+      .maybeSingle();
+
+    if (movError || !mov) {
+      return {
+        ok: false,
+        error: "No se pudo localizar el movimiento solicitado.",
+      };
+    }
+
+    let comprobanteRef: unknown = mov.comprobante_url;
+
+    if (!comprobanteRef && mov.pago_origen_id) {
+      const { data: pagoOrigen, error: pagoErr } = await supabase
+        .from("pagos")
+        .select("id, comprobante_url")
+        .eq("id", mov.pago_origen_id)
+        .maybeSingle();
+
+      if (pagoErr || !pagoOrigen) {
+        return {
+          ok: false,
+          error: "No se pudo localizar el pago origen del comprobante.",
+        };
+      }
+      comprobanteRef = pagoOrigen.comprobante_url;
+    }
+
+    if (!comprobanteRef) {
+      return {
+        ok: false,
+        error: "Este movimiento no tiene un comprobante adjunto.",
+      };
+    }
+
+    const storagePath = extraerPathComprobanteFondoEtapa(
+      comprobanteRef,
+      process.env.NEXT_PUBLIC_CAMPAMENTO_SUPABASE_URL,
+    );
+
+    if (!storagePath) {
+      return {
+        ok: false,
+        error: "La referencia del comprobante no es válida o no pertenece al bucket autorizado.",
+      };
+    }
+
+    const { data, error } = await supabase.storage
+      .from(COMPROBANTES_CAMPA_BUCKET)
+      .createSignedUrl(storagePath, COMPROBANTE_SIGNED_URL_TTL_SECONDS);
+
+    if (error || !data?.signedUrl) {
+      return {
+        ok: false,
+        error: "No se pudo generar el enlace temporal del comprobante. Intentá nuevamente.",
+      };
+    }
+
+    return {
+      ok: true,
+      signedUrl: data.signedUrl,
+      expiresInSeconds: COMPROBANTE_SIGNED_URL_TTL_SECONDS,
+    };
+  } catch (err) {
+    console.error("[obtenerUrlFirmadaComprobanteFondoEtapa] Error:", err);
     return {
       ok: false,
       error: "Ocurrió un error al solicitar el comprobante.",
